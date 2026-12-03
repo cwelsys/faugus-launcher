@@ -83,7 +83,7 @@ def warm_up_gpu():
 
 
 STATUS_LINE = re.compile(
-    "Downloading|Updating|Components are up to date|UMU-Launcher|BattlEye|Easy Anti-Cheat|"
+    "Downloading|Updating|UMU-Launcher|BattlEye|Easy Anti-Cheat|Proton Voice Files|"
     "GE-Proton|Proton-CachyOS|DW-Proton|Proton-Wineland|steamrt3|steamrt4|SteamLinuxRuntime"
 )
 
@@ -92,6 +92,7 @@ DISCORD_FALLBACK_CLIENT_ID = "1566097048770707516"
 DISCORD_DETECTABLE_URL = "https://discord.com/api/v10/applications/detectable"
 DISCORD_DETECTABLE_CACHE = os.path.join(FAUGUS_LAUNCHER_SHARE_DIR, "discord-detectable.json")
 DISCORD_IPC_DIRS = (
+    "",
     "app/com.discordapp.Discord",
     "app/com.discordapp.DiscordCanary",
     "app/dev.vencord.Vesktop",
@@ -347,12 +348,19 @@ class FaugusRun:
             os.environ.pop("PROTON_ENABLE_WAYLAND", None)
             _env_set.discard("PROTON_ENABLE_WAYLAND")
 
-        self.components_exists = (
-            os.path.exists(EAC_DIR) and
-            os.path.exists(BE_DIR) and
-            os.path.exists(os.path.join(VOICES_DIR, "en_US-libritts_r-medium.onnx")) and
-            os.path.exists(UMU_RUN)
-        )
+        windows = bool(protonpath) and protonpath not in [
+            "umu-steamrt4", "umu-sniper", "umu-soldier", "umu-scout", "umu-host", "Linux-Native"]
+        component_files = {
+            "umu": [UMU_RUN],
+            "anticheat": [EAC_DIR, BE_DIR],
+            "voices": [os.path.join(VOICES_DIR, "en_US-libritts_r-medium.onnx")],
+        }
+        self.components = [name for name, wanted in (
+            ("umu", not os.environ.get("DISABLE_UMU")),
+            ("anticheat", windows),
+            ("voices", windows),
+        ) if wanted]
+        self.components_exists = all(os.path.exists(f) for name in self.components for f in component_files[name])
 
         env_from_file = self.load_env_from_file()
         if env_from_file:
@@ -471,8 +479,8 @@ class FaugusRun:
         cmds_to_run = []
         is_sniper = os.environ.get("PROTONPATH") == "umu-sniper"
         force_off = os.environ.get("FAUGUS_DISABLE_UPDATES") or not self.automatic_updates
-        if not os.environ.get("DISABLE_UMU") and (not force_off or not self.components_exists):
-            cmds_to_run.append([sys.executable, "-m", "faugus.components"])
+        if self.components and (not force_off or not self.components_exists):
+            cmds_to_run.append([sys.executable, "-m", "faugus.components", *self.components])
 
         if not is_sniper:
             if force_off: set_env("UMU_RUNTIME_UPDATE", "0")
@@ -549,7 +557,8 @@ class FaugusRun:
             key, value = line.split("=", 1)
             key, value = key.strip(), value.strip()
 
-            os.environ[key] = value
+            if key not in _env_set:
+                os.environ[key] = value
             env_from_file[key] = value
 
         return env_from_file
@@ -629,23 +638,12 @@ class FaugusRun:
             return False
 
         def update_ui():
-            if (
-                "Downloading" in clean_line
-                or "Updating BattlEye..." in clean_line
-                or "Updating Easy Anti-Cheat..." in clean_line
-                or "Updating UMU-Launcher..." in clean_line
-            ):
+            if "Downloading" in clean_line or "Updating" in clean_line:
                 if self.splash_process is None:
                     self.show_splash()
 
-            if "Components are up to date" in clean_line:
-                if self.splash_process or self.splash_allowed:
-                    self.splash_label(_("Components are up to date"))
-                    self.hide_progress()
-                return False
-
             component = next((c for c in (
-                "UMU-Launcher", "BattlEye", "Easy Anti-Cheat", "GE-Proton",
+                "BattlEye and Easy Anti-Cheat", "UMU-Launcher", "BattlEye", "Easy Anti-Cheat", "GE-Proton",
                 "Proton-CachyOS", "DW-Proton", "Proton-Wineland", "Proton Voice Files",
             ) if c in clean_line), None)
             if component is None and ("steamrt3" in clean_line or "steamrt4" in clean_line or "SteamLinuxRuntime" in clean_line):
@@ -662,9 +660,11 @@ class FaugusRun:
             elif component and (self.splash_process or self.splash_allowed):
                 if "Updating" in clean_line:
                     self.splash_label(_("Updating") + f" {component}...")
-                elif "Downloading" in clean_line or "Extracting" in clean_line:
-                    action = _("Updating") if self.proton_exists and component != "Proton Voice Files" else _("Downloading")
-                    self.splash_label(f"{action} {component}...")
+                elif "Downloading" in clean_line:
+                    self.splash_label(_("Downloading") + f" {component}...")
+                elif "are up to date" in clean_line:
+                    self.splash_label(f"{component} " + _("are up to date"))
+                    self.hide_progress()
                 elif (
                     "is up to date" in clean_line
                     or "mtree is OK" in clean_line
@@ -1078,6 +1078,8 @@ def main():
     parser.add_argument("--game")
     parser.add_argument("--pre-launch", default="")
     parser.add_argument("--post-launch", default="")
+    parser.add_argument("--title", default="")
+    parser.add_argument("--exe", default="")
     parser.add_argument("--logs", action="store_true")
     parser.add_argument("--splash")
     parser.add_argument("--donate", action="store_true")
@@ -1104,7 +1106,7 @@ def main():
         refresh_shortcut_wm_class(game)
         FaugusRun(launch_options, None, game.get("pre_launch", ""), game.get("post_launch", ""), args.game, with_logs=args.logs, title=game.get("title", ""), exe=game.get("path", "")).run()
     else:
-        FaugusRun(args.message, args.command, args.pre_launch, args.post_launch, with_logs=args.logs).run()
+        FaugusRun(args.message, args.command, args.pre_launch, args.post_launch, with_logs=args.logs, title=args.title, exe=args.exe).run()
 
 
 if __name__ == "__main__":
