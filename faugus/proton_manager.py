@@ -19,10 +19,10 @@ warnings.filterwarnings('ignore', category=DeprecationWarning)
 
 gi.require_version("Gtk", "4.0")
 
-from gi.repository import Gtk, GLib
+from gi.repository import Gtk, GLib, Pango
 from faugus.language_config import *
 from faugus.core import github_api_headers
-from faugus.utils import widget_children, hide_dialog_action_area, run_in_background, idle_add_while_open, IdComboBox, apply_titlebar_preference, get_effective_accent_rgb
+from faugus.utils import widget_children, run_in_background, idle_add_while_open, IdComboBox, set_button_progress, clear_button_progress
 
 GLib.set_prgname("io.github.Faugus.faugus-launcher")
 
@@ -71,23 +71,15 @@ class _DownloadCancelled(Exception):
     pass
 
 
-class ProtonDownloader(Gtk.Dialog):
-    def __init__(self):
-        super().__init__(title=_("Proton Manager"))
-        apply_titlebar_preference(self)
-        hide_dialog_action_area(self)
-        self.set_resizable(False)
-        self.set_modal(True)
+class ProtonDownloader(Gtk.Box):
+    def __init__(self, on_close):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self.on_close = on_close
 
         self.closed_event = threading.Event()
         self.fetched_variants = set()
         self.fetching_variants = set()
 
-        self.content_area = self.get_content_area()
-        self.content_area.set_halign(Gtk.Align.CENTER)
-        self.content_area.set_valign(Gtk.Align.CENTER)
-        self.content_area.set_vexpand(True)
-        self.content_area.set_hexpand(True)
 
         self.view_stack = Gtk.Stack()
         self.view_stack.set_halign(Gtk.Align.FILL)
@@ -98,29 +90,25 @@ class ProtonDownloader(Gtk.Dialog):
 
         self.tab_switcher = IdComboBox()
         self.tab_switcher.set_hexpand(True)
-        self.tab_switcher.set_margin_top(10)
         self.tab_switcher.set_margin_start(10)
         self.tab_switcher.set_margin_end(10)
         self.tab_switcher.connect("changed", self.on_tab_switcher_changed)
 
         content_scroll = Gtk.ScrolledWindow()
         content_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        content_scroll.set_size_request(-1, 500)
+        content_scroll.set_size_request(420, 500)
         content_scroll.set_vexpand(True)
         content_scroll.set_child(self.view_stack)
 
         box_tabs = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box_tabs.set_margin_top(10)
+        box_tabs.set_margin_start(10)
+        box_tabs.set_margin_end(10)
+        box_tabs.set_margin_bottom(10)
         box_tabs.append(self.tab_switcher)
         box_tabs.append(content_scroll)
 
-        frame = Gtk.Frame()
-        frame.set_margin_top(10)
-        frame.set_margin_start(10)
-        frame.set_margin_end(10)
-        frame.set_margin_bottom(10)
-        frame.set_child(box_tabs)
-
-        self.content_area.append(frame)
+        self.append(box_tabs)
 
         self.grids = {}
         self.status_rows = {}
@@ -152,6 +140,10 @@ class ProtonDownloader(Gtk.Dialog):
         self.tab_switcher.set_active(0)
 
         self.ensure_releases_fetched(self.tab_switcher.get_active_id())
+
+    def cancel(self):
+        self.closed_event.set()
+        self.on_close(self)
 
     def on_tab_switcher_changed(self, combo):
         key = combo.get_active_id()
@@ -335,6 +327,7 @@ class ProtonDownloader(Gtk.Dialog):
         label = Gtk.Label(label=path.name, xalign=0)
         label.set_halign(Gtk.Align.START)
         label.set_hexpand(True)
+        label.set_ellipsize(Pango.EllipsizeMode.END)
         grid.attach(label, 0, row_index, 1, 1)
 
         button = Gtk.Button()
@@ -361,6 +354,7 @@ class ProtonDownloader(Gtk.Dialog):
         label = Gtk.Label(label=display_tag_name, xalign=0)
         label.set_halign(Gtk.Align.START)
         label.set_hexpand(True)
+        label.set_ellipsize(Pango.EllipsizeMode.END)
         grid.attach(label, 0, row_index, 1, 1)
 
         button = Gtk.Button()
@@ -368,7 +362,6 @@ class ProtonDownloader(Gtk.Dialog):
         button.connect("clicked", self.on_button_clicked, release, variant)
         button.set_size_request(120, -1)
         button.download_cancel_event = None
-        button.progress_css_provider = None
         grid.attach(button, 1, row_index, 1, 1)
 
     def add_latest_row(self, kind):
@@ -379,6 +372,7 @@ class ProtonDownloader(Gtk.Dialog):
         label = Gtk.Label(label=f"{cfg['label']} Latest", xalign=0)
         label.set_halign(Gtk.Align.START)
         label.set_hexpand(True)
+        label.set_ellipsize(Pango.EllipsizeMode.END)
         grid.attach(label, 0, 0, 1, 1)
 
         button = Gtk.Button()
@@ -386,7 +380,6 @@ class ProtonDownloader(Gtk.Dialog):
         button.connect("clicked", self.on_latest_clicked, kind)
         button.set_size_request(120, -1)
         button.download_cancel_event = None
-        button.progress_css_provider = None
         grid.attach(button, 1, 0, 1, 1)
 
     def on_latest_clicked(self, button, kind):
@@ -406,10 +399,10 @@ class ProtonDownloader(Gtk.Dialog):
 
         self.hide_status(kind, "latest")
         self.set_button_label(button, _("Cancel"))
-        self.set_button_progress(button, 0)
+        set_button_progress(button, 0)
 
         def finish(new_label):
-            self.clear_button_progress(button)
+            clear_button_progress(button)
             button.download_cancel_event = None
             self.set_button_label(button, new_label)
 
@@ -422,7 +415,7 @@ class ProtonDownloader(Gtk.Dialog):
                 pct = int(frac * 100)
                 if pct != last_pct[0]:
                     last_pct[0] = pct
-                    idle_add_while_open(closed_event, self.set_button_progress, button, frac)
+                    idle_add_while_open(closed_event, set_button_progress, button, frac)
 
             try:
                 ensure_latest(kind, _progress)
@@ -462,26 +455,6 @@ class ProtonDownloader(Gtk.Dialog):
         else:
             button.remove_css_class("destructive-action")
 
-    def set_button_progress(self, button, fraction):
-        provider = button.progress_css_provider
-        if provider is None:
-            provider = Gtk.CssProvider()
-            button.progress_css_provider = provider
-            button.get_style_context().add_provider(provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-
-        pct = max(0.0, min(1.0, fraction)) * 100
-        r, g, b = get_effective_accent_rgb()
-        css = (
-            "button { background-image: linear-gradient(to right, "
-            f"rgba({r}, {g}, {b}, 0.5) {pct:.1f}%, transparent {pct:.1f}%); }}"
-        )
-        provider.load_from_string(css)
-
-    def clear_button_progress(self, button):
-        if button.progress_css_provider is not None:
-            button.get_style_context().remove_provider(button.progress_css_provider)
-            button.progress_css_provider = None
-
     def on_button_clicked(self, widget, release, variant):
         if widget.download_cancel_event is not None:
             widget.download_cancel_event.set()
@@ -515,10 +488,10 @@ class ProtonDownloader(Gtk.Dialog):
         button.download_cancel_event = cancel_event
 
         self.set_button_label(button, _("Cancel"))
-        self.set_button_progress(button, 0)
+        set_button_progress(button, 0)
 
         def finish(new_label):
-            self.clear_button_progress(button)
+            clear_button_progress(button)
             button.download_cancel_event = None
             self.set_button_label(button, new_label)
 
@@ -538,7 +511,7 @@ class ProtonDownloader(Gtk.Dialog):
                     pct = int(frac * 100)
                     if pct != last_pct[0]:
                         last_pct[0] = pct
-                        idle_add_while_open(closed_event, self.set_button_progress, button, frac)
+                        idle_add_while_open(closed_event, set_button_progress, button, frac)
 
                 stream = StreamProgress(response.raw, total_size, _progress)
 

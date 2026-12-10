@@ -14,14 +14,13 @@ from concurrent.futures import ThreadPoolExecutor
 import gi
 gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
-from faugus.path_manager import FAUGUS_PNG_RASTER, LEGENDARY, LEGENDARY_CONFIG, PathManager, subprocess_env, GAMES_JSON, PRESETS_FILE, COMPATIBILITY_DIRS, FAUGUS_LAUNCHER_STATE_DIR, PROTON_CACHYOS, MANGOHUD_DIR, GAMEMODERUN, ICONS_DIR, COVERS_DIR, FILECHOOSER_FOLDERS_FILE, CONFIG_FILE_DIR
+from faugus.path_manager import FAUGUS_PNG_RASTER, LEGENDARY, LEGENDARY_CONFIG, PathManager, subprocess_env, GAMES_JSON, PRESETS_FILE, COMPATIBILITY_DIRS, FAUGUS_LAUNCHER_STATE_DIR, PROTON_CACHYOS, MANGOHUD_DIR, GAMEMODERUN, ICONS_DIR, COVERS_DIR, FILECHOOSER_FOLDERS_FILE, CONFIG_FILE_DIR, IS_FLATPAK, LAUNCHER_PATH, LAUNCHER_MODULE_ARGS
 from gi.repository import Gtk, Gdk, Gio, GLib, GdkPixbuf, Pango, GObject, Adw
-from faugus.core import epic_error, epic_installed_game, epic_installed_mtime, umu_game_id, game_wm_class, stop_request_path, kill_by_faugusid, ensure_parent_dir, atomic_write, load_json_file, save_json_file, build_lossless_env, expand_path, resolve_protonpath, resolve_game_runner, get_gpus, scan_gpus, get_steamgriddb_session, fetch_steamgriddb_candidates, load_json_file_or_none, version_key, latest_installed_umu_proton, update_games_json
+from faugus.core import epic_error, epic_installed_game, epic_installed_mtime, game_wm_class, stop_request_path, kill_by_faugusid, ensure_parent_dir, load_json_file, save_json_file, build_lossless_env, expand_path, resolve_protonpath, resolve_game_runner, get_gpus, get_steamgriddb_session, fetch_steamgriddb_candidates, load_json_file_or_none, version_key
 
 os.environ.setdefault("VK_LOADER_LAYERS_DISABLE", "VK_LAYER_LSFGVK_frame_generation")
 
 def _log_writer_filter(log_level, fields, n_fields, user_data):
-    import ctypes
     for f in fields:
         if f.key == "MESSAGE":
             try:
@@ -106,9 +105,9 @@ class HiDpiMixin:
     def device_scale(self: Gtk.Widget):
         return max(1, self.get_scale_factor())
 
-    def new_texture_from_image(self: Gtk.Widget, path, width=None, height=None, keep_aspect_ratio=False):
+    def new_texture_from_image(self: Gtk.Widget, path, width=None, height=None):
         if not (width and height):
-            return Gdk.Texture.new_for_pixbuf(safe_load_pixbuf(path, None, None, keep_aspect_ratio))
+            return Gdk.Texture.new_for_pixbuf(safe_load_pixbuf(path))
 
         def build(scale):
             return texture_from_pixbuf(load_resized_pixbuf(path, int(width * scale), int(height * scale)), True)
@@ -190,14 +189,14 @@ def load_resized_pixbuf(path, width, height):
         with Image.open(path) as image:
             data = image.convert("RGBA").resize((width, height), Image.LANCZOS).tobytes()
     except OSError:
-        return safe_load_pixbuf(path, width, height, False)
+        return safe_load_pixbuf(path, width, height)
     return GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(data), GdkPixbuf.Colorspace.RGB, True, 8, width, height, width * 4)
 
 
-def safe_load_pixbuf(path, w=None, h=None, keep_aspect_ratio=False):
+def safe_load_pixbuf(path, w=None, h=None):
     try:
         if w and h:
-            return GdkPixbuf.Pixbuf.new_from_file_at_scale(path, w, h, keep_aspect_ratio)
+            return GdkPixbuf.Pixbuf.new_from_file_at_scale(path, w, h, False)
         return GdkPixbuf.Pixbuf.new_from_file(path)
     except GLib.GError as e:
         if "Compressed icons" not in str(e):
@@ -966,7 +965,8 @@ class IdComboBox(Gtk.DropDown):
 
 def apply_titlebar_preference(window):
     from faugus.config_manager import ConfigManager
-    if ConfigManager().config.get('header-bar', 'False') == 'True':
+    config = ConfigManager().config
+    if config.get('header-bar', 'False') == 'True':
         window.set_titlebar(Gtk.HeaderBar())
         add_css_once(
             "headerbar_title_size",
@@ -977,6 +977,33 @@ def apply_titlebar_preference(window):
             }
             """,
         )
+    elif config.get('hide-title-bar', 'False') == 'True':
+        hidden_titlebar = Gtk.Box(visible=False)
+        window.set_titlebar(hidden_titlebar)
+
+        def overlay_controls(window):
+            window.disconnect(handler_id)
+            child = window.get_child()
+            if window.get_titlebar() is not hidden_titlebar or child is None:
+                return
+            box_controls = Gtk.CenterBox()
+            box_controls.set_margin_top(10)
+            box_controls.set_margin_start(10)
+            box_controls.set_margin_end(10)
+            box_controls.set_start_widget(Gtk.WindowControls(side=Gtk.PackType.START, decoration_layout=decoration_layout()))
+            box_controls.set_end_widget(Gtk.WindowControls(side=Gtk.PackType.END, decoration_layout=decoration_layout()))
+            title = Gtk.Label(ellipsize=Pango.EllipsizeMode.END)
+            title.add_css_class("heading")
+            window.bind_property("title", title, "label", GObject.BindingFlags.SYNC_CREATE)
+            box_controls.set_center_widget(title)
+            handle = Gtk.WindowHandle(child=box_controls, valign=Gtk.Align.START)
+            window.set_child(None)
+            overlay = Gtk.Overlay(child=child)
+            overlay.add_overlay(handle)
+            window.set_child(overlay)
+            child.set_margin_top(child.get_margin_top() + handle.measure(Gtk.Orientation.VERTICAL, -1)[1])
+
+        handler_id = window.connect("show", overlay_controls)
 
 
 def hide_dialog_action_area(dialog):
@@ -1017,12 +1044,14 @@ def track_cell_editing(renderer):
     return lambda: state["editable"] and state["editable"].editing_done()
 
 
-def build_bottom_button_box(button_cancel, button_ok, *middle_buttons):
+def build_bottom_button_box(button_cancel, button_ok, *middle_buttons, margin=10):
     bottom_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
     bottom_box.set_homogeneous(True)
-    bottom_box.set_margin_start(10)
-    bottom_box.set_margin_end(10)
-    bottom_box.set_margin_bottom(10)
+    bottom_box.set_margin_start(margin)
+    bottom_box.set_margin_end(margin)
+    bottom_box.set_margin_bottom(margin)
+    button_cancel.add_css_class("page-cancel")
+    button_ok.add_css_class("suggested-action")
     bottom_box.append(button_cancel)
     for button in middle_buttons:
         bottom_box.append(button)
@@ -1041,17 +1070,27 @@ def _release_widgets(widget):
         _release_widgets(child)
 
 
+def _widget_tree(widget):
+    controllers = widget.observe_controllers()
+    tree = [widget, *(controllers.get_item(i) for i in range(controllers.get_n_items()))]
+    for child in widget_children(widget):
+        tree.extend(_widget_tree(child))
+    return tree
+
+
 _trim_source = [0]
 
 
 def _trim_tick():
+    _trim_source[0] = 0
     release_unused_memory()
-    return GLib.SOURCE_CONTINUE
+    return GLib.SOURCE_REMOVE
 
 
 def schedule_malloc_trim():
-    if not _trim_source[0]:
-        _trim_source[0] = GLib.timeout_add_seconds(10, _trim_tick)
+    if _trim_source[0]:
+        GLib.source_remove(_trim_source[0])
+    _trim_source[0] = GLib.timeout_add_seconds(10, _trim_tick)
 
 
 def destroy_and_release(widget):
@@ -1064,20 +1103,25 @@ def destroy_and_release(widget):
     if isinstance(widget, Gtk.Window):
         widget.set_focus(None)
 
-    _release_widgets(widget)
+    root = widget.get_content_area() if isinstance(widget, Gtk.Dialog) else widget
+    _release_widgets(root)
 
-    if isinstance(widget, Gtk.Dialog):
-        content = widget.get_content_area()
-        for child in widget_children(content):
-            content.remove(child)
+    if isinstance(root, Gtk.Box):
+        tree = _widget_tree(root)
+        for child in widget_children(root):
+            root.remove(child)
+        for item in tree:
+            if not isinstance(item, Gtk.TreeView):
+                GObject.signal_handlers_destroy(item)
     elif hasattr(widget, "set_child"):
         widget.set_child(None)
 
-    controllers = widget.observe_controllers()
-    for controller in [controllers.get_item(i) for i in range(controllers.get_n_items())]:
-        widget.remove_controller(controller)
-
-    widget.destroy()
+    if isinstance(widget, Gtk.Window):
+        widget.destroy()
+    else:
+        controllers = widget.observe_controllers()
+        for controller in [controllers.get_item(i) for i in range(controllers.get_n_items())]:
+            widget.remove_controller(controller)
     for value in vars(widget).values():
         if isinstance(value, (LaunchArgumentsEditor, AddAppPanel, LosslessPanel)):
             value.__dict__.clear()
@@ -1112,6 +1156,24 @@ def load_text_progressively(path, text_view, is_open, on_loaded):
     GLib.idle_add(step)
 
 
+def build_desktop_file_content(title, exec_args, icon_path, working_directory, wm_class=None):
+    if IS_FLATPAK:
+        exec_line = f'Exec=flatpak run --command={LAUNCHER_PATH} io.github.Faugus.faugus-launcher {LAUNCHER_MODULE_ARGS}{exec_args}\n'
+    else:
+        exec_line = f'Exec={LAUNCHER_PATH} {LAUNCHER_MODULE_ARGS}{exec_args}\n'
+
+    return (
+        f'[Desktop Entry]\n'
+        f'Name={title}\n'
+        f'{exec_line}'
+        f'Icon={icon_path}\n'
+        f'Type=Application\n'
+        f'Categories=Game;\n'
+        f'Path={working_directory}\n'
+        + (f'StartupWMClass={wm_class}\n' if wm_class else '')
+    )
+
+
 def format_title(title):
     title = title.strip().lower()
     title = re.sub(r"[^\w\s-]", "", title)
@@ -1128,7 +1190,26 @@ def unique_gameid(base, existing_ids):
     return f"{base}-{n}"
 
 
+def as_window(widget):
+    if widget is not None and not isinstance(widget, Gtk.Window):
+        widget = widget.get_root()
+    while isinstance(widget, Gtk.Window) and not widget.get_visible() and widget.get_transient_for() is not None:
+        widget = widget.get_transient_for()
+    return widget
+
+
+def present_dialog(dialog):
+    host = as_window(dialog.get_transient_for())
+    if host is None or not hasattr(host, "show_dialog_page"):
+        host = next((w for w in Gtk.Window.list_toplevels() if hasattr(w, "show_dialog_page") and w.get_visible()), None)
+    if host is None:
+        dialog.present()
+        return
+    host.show_dialog_page(dialog)
+
+
 def new_file_chooser(parent, title, action, accept_label=None, cancel_label=None):
+    parent = as_window(parent)
     config = load_json_file(CONFIG_FILE_DIR, default={})
     gamepad_navigation = config.get('gamepad-navigation', 'False') == 'True'
 
@@ -1401,36 +1482,6 @@ def add_image_file_filters(filechooser, include_ico=True):
     filechooser.add_filter(image_filter)
 
 
-_active_media_streams = []
-
-
-def find_sound_theme_file(name):
-    theme = Gtk.Settings.get_default().get_property("gtk-sound-theme-name") or "freedesktop"
-    data_dirs = [GLib.get_user_data_dir(), *GLib.get_system_data_dirs()]
-    for theme_name in dict.fromkeys((theme, "freedesktop")):
-        for data_dir in data_dirs:
-            for ext in ("oga", "ogg", "wav"):
-                path = os.path.join(data_dir, "sounds", theme_name, "stereo", f"{name}.{ext}")
-                if os.path.isfile(path):
-                    return path
-    return None
-
-
-def play_system_bell():
-    path = find_sound_theme_file("bell")
-    if not path:
-        return
-    media = Gtk.MediaFile.new_for_filename(path)
-    _active_media_streams.append(media)
-
-    def on_notify_ended(stream, _pspec):
-        if stream.get_ended() and stream in _active_media_streams:
-            _active_media_streams.remove(stream)
-
-    media.connect("notify::ended", on_notify_ended)
-    media.play()
-
-
 def mark_invalid_widget(widget, css_class="entry"):
     widget.add_css_class(css_class)
 
@@ -1458,13 +1509,12 @@ def is_valid_image(file_path):
         return False
 
 
-def show_message_dialog(text1, text2="", parent=None, confirm_label=None, cancel_label=None, callback=None, modal=True):
-    dialog = Gtk.Dialog(title="Faugus", transient_for=parent)
+def show_message_dialog(text1, text2="", parent=None, confirm_label=None, cancel_label=None, callback=None, title=None):
+    dialog = Gtk.Dialog(title=title or (_("Confirmation") if cancel_label else _("Warning")), transient_for=as_window(parent))
     apply_titlebar_preference(dialog)
     hide_dialog_action_area(dialog)
-    dialog.set_modal(modal)
+    dialog.set_modal(True)
     dialog.set_resizable(False)
-    play_system_bell()
 
     content_area = dialog.get_content_area()
     content_area.set_halign(Gtk.Align.CENTER)
@@ -1472,16 +1522,10 @@ def show_message_dialog(text1, text2="", parent=None, confirm_label=None, cancel
     content_area.set_vexpand(True)
     content_area.set_hexpand(True)
 
-    frame = Gtk.Frame()
-    frame.set_margin_start(10)
-    frame.set_margin_end(10)
-    frame.set_margin_top(10)
-    frame.set_margin_bottom(10)
-
-    box_top = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-    box_top.set_margin_start(20)
-    box_top.set_margin_end(20)
-    box_top.set_margin_top(20)
+    box_top = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, hexpand=True)
+    box_top.set_margin_start(30)
+    box_top.set_margin_end(30)
+    box_top.set_margin_top(10)
     box_top.set_margin_bottom(20)
 
     label1 = Gtk.Label(label=text1)
@@ -1502,17 +1546,17 @@ def show_message_dialog(text1, text2="", parent=None, confirm_label=None, cancel
     if cancel_label:
         button_cancel = Gtk.Button(label=cancel_label)
         button_cancel.set_hexpand(True)
+        button_cancel.add_css_class("page-cancel")
         button_cancel.connect("clicked", lambda w: dialog.response(Gtk.ResponseType.CANCEL))
         box_bottom.append(button_cancel)
 
     button_confirm = Gtk.Button(label=confirm_label or _("Ok"))
     button_confirm.set_hexpand(True)
+    button_confirm.add_css_class("suggested-action")
     button_confirm.connect("clicked", lambda w: dialog.response(Gtk.ResponseType.OK))
     box_bottom.append(button_confirm)
 
-    frame.set_child(box_top)
-
-    content_area.append(frame)
+    content_area.append(box_top)
     content_area.append(box_bottom)
 
     def on_response(d, response_id):
@@ -1522,8 +1566,7 @@ def show_message_dialog(text1, text2="", parent=None, confirm_label=None, cancel
             callback(confirmed)
 
     dialog.connect("response", on_response)
-    dialog.present()
-    return dialog
+    present_dialog(dialog)
 
 
 def show_invalid_image_dialog(parent=None):
@@ -1626,21 +1669,69 @@ COVER_RATIO = 2 / 3
 
 
 def keep_banner_ratio(source, target, ratio=BANNER_RATIO, min_width=-1):
-    state = {"width": -1}
-    other = None if target is source else target
+    state = {"width": -1, "clock": None, "handler": 0}
 
-    def on_tick(widget, frame_clock):
-        width = widget.get_width()
+    def on_layout(_clock):
+        width = source.get_width()
         if width > 0 and width != state["width"]:
             state["width"] = width
-            (widget if other is None else other).set_size_request(min_width, math.ceil(width / ratio))
-        return True
+            target.set_size_request(min_width, math.ceil(width / ratio))
 
-    source.add_tick_callback(on_tick)
+    def on_realize(widget):
+        state["clock"] = widget.get_frame_clock()
+        state["handler"] = state["clock"].connect("layout", on_layout)
+
+    def on_unrealize(_widget):
+        state["clock"].disconnect(state["handler"])
+        state["clock"] = None
+
+    source.connect("realize", on_realize)
+    source.connect("unrealize", on_unrealize)
+    if source.get_realized():
+        on_realize(source)
 
 
 _css_providers = {}
 _css_data = {}
+
+
+class ListScroll(Gtk.ScrolledWindow):
+    pass
+
+
+ListScroll.set_css_name("entry")
+
+
+def style_list(scroll):
+    add_css_once("lists", """
+        entry.list-scroll {
+            padding: 0;
+            min-height: 0;
+        }
+        .list-content:not(:selected):not(:checked),
+        treeview.list-content > header > button {
+            background-color: transparent;
+        }
+    """, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+    scroll.add_css_class("list-scroll")
+    scroll.set_overflow(Gtk.Overflow.HIDDEN)
+    content = scroll.get_child()
+    if isinstance(content, Gtk.Viewport):
+        content = content.get_child()
+    content.add_css_class("list-content")
+
+
+def log_view():
+    text_view = Gtk.TextView(editable=False, cursor_visible=False)
+    text_view.set_left_margin(10)
+    text_view.set_right_margin(10)
+    text_view.set_top_margin(10)
+    text_view.set_bottom_margin(10)
+    scroll = ListScroll()
+    scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+    scroll.set_child(text_view)
+    style_list(scroll)
+    return scroll, text_view
 
 
 def add_css_once(key, css, priority=Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION):
@@ -1657,11 +1748,100 @@ def add_css_once(key, css, priority=Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION):
     css_provider.load_from_data(data)
 
 
+def load_section_css():
+    add_css_once("sections", """
+        label.section-title {
+            font-weight: bold;
+            opacity: 0.6;
+        }
+    """)
+
+
+def load_page_css():
+    add_css_once(
+        "pages",
+        """
+        .page-card {
+            background-color: @theme_bg_color;
+            border: 1px solid alpha(currentColor, 0.1);
+            border-radius: 12px;
+        }
+        .page-header { padding: 8px; }
+        label.page-title { font-size: 16px; font-weight: bold; }
+        .settings-sidebar { padding: 12px 8px; background-color: alpha(currentColor, 0.03); }
+        .settings-sidebar > button { padding: 6px 12px; }
+        """,
+    )
+
+
+def decoration_layout():
+    layout = Gtk.Settings.get_default().get_property("gtk-decoration-layout") or ""
+    return ":".join(",".join(b for b in part.split(",") if b and b != "icon") for part in layout.split(":"))
+
+
+def sidebar_button(button_class, label):
+    button = button_class(child=Gtk.Label(label=label, xalign=0))
+    button.add_css_class("flat")
+    return button
+
+
+def build_sidebar(stack, tabs, width):
+    sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    sidebar.add_css_class("settings-sidebar")
+    sidebar.set_size_request(width, -1)
+    buttons = []
+    for name, label in tabs:
+        button = sidebar_button(Gtk.ToggleButton, label)
+        if buttons:
+            button.set_group(buttons[0])
+        else:
+            button.set_active(True)
+        button.connect("toggled", lambda btn, n=name: stack.set_visible_child_name(n) if btn.get_active() else None)
+        sidebar.append(button)
+        buttons.append(button)
+
+    entering = [False]
+
+    def on_sidebar_enter(controller):
+        entering[0] = True
+        GLib.idle_add(entering.__setitem__, 0, False)
+
+    def on_button_enter(controller):
+        button = controller.get_widget()
+        if not entering[0]:
+            button.set_active(True)
+            return
+        entering[0] = False
+        active = next((b for b in buttons if b.get_active()), button)
+        if active is not button:
+            GLib.idle_add(lambda: active.grab_focus() and GLib.SOURCE_REMOVE)
+
+    focus = Gtk.EventControllerFocus()
+    focus.connect("enter", on_sidebar_enter)
+    sidebar.add_controller(focus)
+    for button in buttons:
+        focus = Gtk.EventControllerFocus()
+        focus.connect("enter", on_button_enter)
+        button.add_controller(focus)
+    return sidebar, buttons
+
+
+def sidebar_layout(sidebar, *children):
+    content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
+    for child in children:
+        content.append(child)
+    root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+    root.append(sidebar)
+    root.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
+    root.append(content)
+    return root
+
+
 def load_red_entry_css():
     add_css_once(
         "red_entry",
         """
-        .entry {
+        .entry, .combobox {
             border: 1px solid red;
         }
         """,
@@ -1770,6 +1950,17 @@ def extract_ico(exe_path, output_path):
 
 
 def make_donate_buttons():
+    add_css_once("donate_buttons", """
+    .paypal {
+        color: white;
+        background: #001C64;
+    }
+    .kofi {
+        color: white;
+        background: #1AC0FF;
+    }
+    """, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+
     button_kofi = Gtk.Button(label="Ko-fi")
     button_kofi.connect("clicked", on_button_kofi_clicked)
     button_kofi.add_css_class("kofi")
@@ -1922,19 +2113,16 @@ def game_to_dict(game):
     return {field: getattr(game, field) for field in GAME_FIELDS}
 
 
-def game_to_save_dict(game, hidden=None):
-    d = {**game_to_dict(game),
-         "mangohud": True if game.mangohud else "",
-         "gamemode": True if game.gamemode else "",
-         "sdl_enabled": True if game.sdl_enabled else "",
-         "discord_rpc": True if game.discord_rpc else "",
-         "wayland": True if game.wayland else "",
-         "wow64": True if game.wow64 else "",
-         "addapp_enabled": "addapp_enabled" if game.addapp_enabled else "",
-         "disable_umu": True if game.disable_umu else ""}
-    if hidden is not None:
-        d["hidden"] = hidden
-    return d
+def game_to_save_dict(game):
+    return {**game_to_dict(game),
+            "mangohud": True if game.mangohud else "",
+            "gamemode": True if game.gamemode else "",
+            "sdl_enabled": True if game.sdl_enabled else "",
+            "discord_rpc": True if game.discord_rpc else "",
+            "wayland": True if game.wayland else "",
+            "wow64": True if game.wow64 else "",
+            "addapp_enabled": "addapp_enabled" if game.addapp_enabled else "",
+            "disable_umu": True if game.disable_umu else ""}
 
 
 def prepare_game_kwargs(data):
@@ -2076,10 +2264,11 @@ class LaunchArgumentsEditor:
 
         self.attach_drag_and_drop(tree)
 
-        scroll = Gtk.ScrolledWindow()
+        scroll = ListScroll()
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         scroll.set_min_content_height(150)
         scroll.set_child(tree)
+        style_list(scroll)
 
         label_header = Gtk.Label(label=header)
         label_header.set_halign(Gtk.Align.START)
@@ -2229,8 +2418,10 @@ class AddAppPanel:
         self.widget = build_grid()
         self.widget.attach(self.checkbox_enable, 0, 0, 1, 1)
         self.widget.attach(self.label_path, 0, 1, 1, 1)
-        self.widget.attach(self.entry_path, 0, 2, 3, 1)
-        self.widget.attach(self.button_search, 3, 2, 1, 1)
+        box_path = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        box_path.append(self.entry_path)
+        box_path.append(self.button_search)
+        self.widget.attach(box_path, 0, 2, 4, 1)
         self.widget.attach(self.label_delay, 0, 3, 1, 1)
         self.widget.attach(self.spin_delay, 0, 4, 4, 1)
         self.widget.attach(self.checkbox_first, 0, 5, 1, 1)
@@ -2277,8 +2468,6 @@ class LosslessPanel:
 
         self.label_location = Gtk.Label(label=_("Lossless Scaling Location"))
         self.label_location.set_halign(Gtk.Align.START)
-
-        load_red_entry_css()
 
         self.entry_location = Gtk.Entry()
         self.entry_location.set_text(current_location)
@@ -2527,11 +2716,36 @@ def get_effective_accent_rgb():
     return (30, 30, 34)
 
 
+def set_button_progress(button, fraction):
+    provider = getattr(button, "progress_css_provider", None)
+    if provider is None:
+        provider = Gtk.CssProvider()
+        button.progress_css_provider = provider
+        button.get_style_context().add_provider(provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    pct = max(0.0, min(1.0, fraction)) * 100
+    r, g, b = get_effective_accent_rgb()
+    css = (
+        "button { background-image: linear-gradient(to right, "
+        f"rgba({r}, {g}, {b}, 0.5) {pct:.1f}%, transparent {pct:.1f}%); }}"
+    )
+    provider.load_from_string(css)
+
+
+def clear_button_progress(button):
+    provider = getattr(button, "progress_css_provider", None)
+    if provider is not None:
+        button.get_style_context().remove_provider(provider)
+        button.progress_css_provider = None
+
+
 _theme_engine_lock_handler = None
 
 
 def apply_theme_engine(theme_engine):
     settings = Gtk.Settings.get_default()
+    if hasattr(Gtk, "FontRendering"):
+        settings.set_property("gtk-font-rendering", Gtk.FontRendering.MANUAL)
 
     global _theme_engine_lock_handler
     if _theme_engine_lock_handler is not None:
@@ -2624,16 +2838,27 @@ def fetch_steamgriddb_autocomplete(api_key, term, limit=10):
         return []
 
 
-def create_suggestion_popover(entry, window, on_pick, align_start=False):
+def create_suggestion_popover(entry, on_pick, align_start=False):
     popover = Gtk.Popover()
     popover.set_has_arrow(False)
     popover.set_autohide(False)
     if align_start:
         popover.set_halign(Gtk.Align.START)
     popover.add_css_class("suggestion-popover")
-    popover.set_parent(entry)
-    entry.connect("destroy", lambda w: popover.unparent())
-    window.connect("notify::is-active", lambda w, p: None if w.is_active() else popover.popdown())
+    entry.connect("realize", lambda w: popover.set_parent(w))
+    entry.connect("unrealize", lambda w: popover.unparent())
+    active_handler = {}
+
+    def on_map(widget):
+        root = widget.get_root()
+        active_handler[root] = root.connect("notify::is-active", lambda w, p: None if w.is_active() else popover.popdown())
+        root.add_controller(click_controller)
+
+    def on_unmap(widget):
+        for root, handler_id in active_handler.items():
+            root.disconnect(handler_id)
+            root.remove_controller(click_controller)
+        active_handler.clear()
 
     def on_key_pressed(controller, keyval, keycode, state):
         if keyval == Gdk.KEY_Escape and popover.get_visible():
@@ -2665,7 +2890,7 @@ def create_suggestion_popover(entry, window, on_pick, align_start=False):
     def on_click_outside(gesture, n_press, x, y):
         if not popover.get_visible():
             return
-        w = window.pick(x, y, Gtk.PickFlags.DEFAULT)
+        w = gesture.get_widget().pick(x, y, Gtk.PickFlags.DEFAULT)
         while w is not None:
             if w is popover or w is entry:
                 return
@@ -2675,7 +2900,8 @@ def create_suggestion_popover(entry, window, on_pick, align_start=False):
     click_controller = Gtk.GestureClick()
     click_controller.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
     click_controller.connect("pressed", on_click_outside)
-    window.add_controller(click_controller)
+    entry.connect("map", on_map)
+    entry.connect("unmap", on_unmap)
 
     listbox = Gtk.ListBox()
     listbox.set_selection_mode(Gtk.SelectionMode.NONE)
@@ -2704,7 +2930,10 @@ def create_suggestion_popover(entry, window, on_pick, align_start=False):
             row.set_child(label)
             row.suggestion = item
             listbox.append(row)
+        overflow = listbox.measure(Gtk.Orientation.VERTICAL, -1)[1] > scroll.get_max_content_height()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC if overflow else Gtk.PolicyType.NEVER)
         popover.popup()
+        popover.present()
 
     popover.populate = populate
     return popover
@@ -2723,12 +2952,12 @@ def show_steamgriddb_picker(obj, category):
         show_message_dialog(
             _("No SteamGridDB API key configured."),
             _("Add your API key in Settings first."),
+            title="SteamGridDB",
             parent=obj,
         )
         return
 
     if not game_name:
-        load_red_entry_css()
         mark_invalid_widget(obj.entry_title)
         if hasattr(obj, "tab_button_widgets") and hasattr(obj, "tab_names"):
             obj.tab_button_widgets[obj.tab_names.index("page1")].set_active(True)
@@ -2742,18 +2971,10 @@ def show_steamgriddb_picker(obj, category):
     ratios = {"cover": 600 / 900, "banner": BANNER_RATIO, "icon": 1.0}
     keys = {"cover": "grids", "banner": "heroes", "icon": "icons"}
 
-    dialog = Gtk.Dialog(title=titles.get(category), transient_for=obj)
-    apply_titlebar_preference(dialog)
-    hide_dialog_action_area(dialog)
-    dialog.set_modal(True)
+    dialog = Gtk.Dialog(title=titles.get(category), transient_for=as_window(obj))
     dialog.set_default_size(720, 480)
 
     closed_state = [False]
-
-    def on_close_request(*_a):
-        closed_state[0] = True
-        return False
-    dialog.connect("close-request", on_close_request)
 
     def on_response(d, response_id):
         closed_state[0] = True
@@ -2959,7 +3180,7 @@ def show_steamgriddb_picker(obj, category):
         start_search(name, item["id"])
 
     suggestion_state = {"term": game_name, "request": 0}
-    suggestion_popover = create_suggestion_popover(search_entry, dialog, on_suggestion_picked, align_start=True)
+    suggestion_popover = create_suggestion_popover(search_entry, on_suggestion_picked, align_start=True)
 
     dialog.entry_title = search_entry
     dialog.steamgriddb_enabled = True
@@ -2995,7 +3216,7 @@ def show_steamgriddb_picker(obj, category):
 
     start_search(game_name, game_id, steam_appid)
 
-    dialog.present()
+    present_dialog(dialog)
 
 
 def get_average_color(image_path):
@@ -3214,18 +3435,6 @@ class FaugusDonate(HiDpiMixin):
         hide_dialog_action_area(dialog)
         dialog.set_decorated(False)
         dialog.set_resizable(False)
-        play_system_bell()
-    
-        add_css_once("donate_dialog", """
-        .paypal {
-            color: white;
-            background: #001C64;
-        }
-        .kofi {
-            color: white;
-            background: #1AC0FF;
-        }
-        """, Gtk.STYLE_PROVIDER_PRIORITY_USER)
 
         content_area = dialog.get_content_area()
         content_area.set_halign(Gtk.Align.CENTER)
@@ -3304,39 +3513,3 @@ class FaugusMessage:
 
     def run(self):
         self.loop.run()
-
-
-class FaugusLogWindow:
-    def __init__(self):
-        apply_runner_theme(_load_config())
-        load_frame_css()
-        self.window = Gtk.Window(title="Winetricks Logs")
-        self.window.set_default_size(600, 400)
-
-        scrolled_window = Gtk.ScrolledWindow()
-        scrolled_window.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-
-        self.text_view = Gtk.TextView()
-        self.text_view.set_editable(False)
-        scrolled_window.set_child(self.text_view)
-        self.window.set_child(scrolled_window)
-
-        self.window.connect("close-request", lambda window: True)
-        self.window.present()
-
-    def run(self):
-        self.loop = GLib.MainLoop()
-        Thread(target=self.read_lines, daemon=True).start()
-        self.loop.run()
-
-    def read_lines(self):
-        for line in sys.stdin:
-            GLib.idle_add(self.append_line, line.rstrip("\n"))
-        GLib.idle_add(self.loop.quit)
-
-    def append_line(self, line):
-        buffer = self.text_view.get_buffer()
-        buffer.insert(buffer.get_end_iter(), line + "\n")
-        adj = self.text_view.get_parent().get_vadjustment()
-        adj.set_value(adj.get_upper() - adj.get_page_size())
-        return False

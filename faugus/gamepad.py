@@ -6,13 +6,14 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import Gdk, GLib, GObject, Gtk, Manette
 from faugus.keyboard import VirtualKeyboard
 from faugus.path_manager import PathManager
-from faugus.utils import widget_children, IdComboBox, show_steamgriddb_picker
+from faugus.utils import widget_children, IdComboBox, present_dialog
 from faugus.main_screen_nav import (
     navigate_focus,
     get_active_window,
     _collect_focusable,
     _focus_nearest_in_direction,
     _find_list_base_view,
+    _focus_games_area,
 )
 
 MAPPED_BUTTONS = {
@@ -121,11 +122,13 @@ def init_gamepad(self):
         _attach_device(self, device)
 
     self._gamepad_tick_source = None
+    _watch_app_focus(self)
 
 
 def shutdown_gamepad(self):
     for device, signal_id in self.gamepad_devices.items():
-        device.disconnect(signal_id)
+        if signal_id is not None:
+            device.disconnect(signal_id)
     self.gamepad_devices.clear()
     self.gamepad_monitor = None
     self.held_direction = None
@@ -142,7 +145,47 @@ def _attach_device(self, device):
 
     _apply_gamecontrollerdb_mapping(device)
 
+    self.gamepad_devices[device] = None
+    if get_active_window() is not None:
+        _connect_device(self, device)
+
+
+def _connect_device(self, device):
     self.gamepad_devices[device] = device.connect("event", lambda dev, event: _on_device_event(self, event))
+
+
+def _set_device_events(self, enabled):
+    for device, signal_id in list(self.gamepad_devices.items()):
+        if enabled and signal_id is None:
+            _connect_device(self, device)
+        elif not enabled and signal_id is not None:
+            device.disconnect(signal_id)
+            self.gamepad_devices[device] = None
+    if not enabled:
+        self.held_direction = None
+        self.right_stick_x = 0.0
+        self.right_stick_y = 0.0
+
+
+_focus_windows = weakref.WeakSet()
+
+
+def _watch_app_focus(self):
+    def on_active_changed(_window, _pspec):
+        if getattr(self, "gamepad_monitor", None) is not None:
+            _set_device_events(self, get_active_window() is not None)
+
+    def watch(window):
+        if window not in _focus_windows:
+            _focus_windows.add(window)
+            window.connect("notify::is-active", on_active_changed)
+
+    toplevels = Gtk.Window.get_toplevels()
+    for i in range(toplevels.get_n_items()):
+        watch(toplevels.get_item(i))
+    if not getattr(self, "_gamepad_focus_watch", False):
+        self._gamepad_focus_watch = True
+        toplevels.connect("items-changed", lambda model, position, removed, added: [watch(model.get_item(i)) for i in range(position, position + added)])
 
 
 _cursor_hidden = False
@@ -343,7 +386,34 @@ def _dispatch_navigation(self, direction):
         return
     self.active_popover = None
 
+    if self.edit_mode_visible() and get_active_window() is self:
+        before = self.get_focus()
+        in_panel = _in_edit_panel(self, before)
+        navigate_focus(direction)
+        after = self.get_focus()
+        if before is not None and after is not before and _in_edit_panel(self, after) != in_panel:
+            before.grab_focus()
+        return
+
     navigate_focus(direction)
+
+
+def _in_edit_panel(self, widget):
+    return widget is not None and widget.is_ancestor(self.edit_mode)
+
+
+def _focus_edit_region(self, panel):
+    focus = self.get_focus()
+    memory = self.edit_region_focus
+    if focus is not None:
+        memory[_in_edit_panel(self, focus)] = focus
+    target = memory.get(panel)
+    if target is not None and target.get_root() is self and target.is_visible() and target.get_focusable() and _in_edit_panel(self, target) == panel:
+        target.grab_focus()
+    elif panel:
+        self.edit_items["widget"]["button"].grab_focus()
+    else:
+        _focus_games_area(self)
 
 
 def _on_hat_axis(self, event):
@@ -503,6 +573,7 @@ def _on_button_release(self, event):
 def _handle_button_down(self, button, win):
     is_dialog_active = isinstance(win, Gtk.Dialog)
     role = BUTTON_ROLES.get(button)
+    pages = self.pages if self.power_menu_visible() else []
     active_combo = self.gamepad_active_combo
 
     if role == "confirm":
@@ -528,13 +599,35 @@ def _handle_button_down(self, button, win):
             _close_combo(self)
         elif is_dialog_active:
             win.close()
+        elif self.edit_mode_visible():
+            self.close_edit_mode(False)
+        elif pages:
+            pages[-1].cancel()
         elif self.power_menu_visible():
             self.hide_power_menu()
 
     elif active_combo:
         return
 
+    elif not is_dialog_active and isinstance(getattr(pages[-1] if pages else None, "dialog", None), VirtualKeyboard):
+        keyboard = pages[-1].dialog
+        if role == "square":
+            keyboard.on_backspace(None)
+        elif role == "triangle":
+            keyboard.on_toggle_mode(win.get_focus(), "Shift")
+        elif role == "start":
+            keyboard.on_enter(None)
+
+    elif not is_dialog_active and pages:
+        if role in ("square", "triangle"):
+            _handle_treeview_action(role, win.get_focus())
+
     elif is_dialog_active and role in ("square", "triangle") and _handle_treeview_action(role, win.get_focus()):
+        return
+
+    elif not is_dialog_active and self.edit_mode_visible():
+        if role in ("lb", "rb"):
+            _focus_edit_region(self, role == "lb")
         return
 
     elif not is_dialog_active and self.power_menu_visible():
@@ -552,35 +645,6 @@ def _handle_button_down(self, button, win):
             self.button_settings.emit("clicked")
         elif role == "start":
             GLib.idle_add(lambda: self.show_power_menu(None))
-
-    elif isinstance(getattr(win, "view_stack", None), Gtk.Stack):
-        if role == "lb":
-            _switch_stack_tab(win, -1)
-        elif role == "rb":
-            _switch_stack_tab(win, 1)
-
-    elif isinstance(win, VirtualKeyboard):
-        if role == "square":
-            win.on_backspace(None)
-        elif role == "triangle":
-            win.on_toggle_mode(win.get_focus(), "Shift")
-        elif role == "start":
-            win.on_enter(None)
-
-
-def _switch_stack_tab(win, delta):
-    stack = getattr(win, "view_stack", None)
-    names = getattr(win, "tab_names", None)
-    buttons = getattr(win, "tab_button_widgets", None)
-    if not stack or not names or not buttons:
-        return
-
-    current = stack.get_visible_child_name()
-    if current not in names:
-        return
-
-    index = (names.index(current) + delta) % len(names)
-    buttons[index].set_active(True)
 
 
 def _handle_treeview_action(role, treeview):
@@ -648,7 +712,7 @@ def _open_keyboard_for_treeview(path, column, renderer, treeview):
         active_win.present()
 
     dialog = VirtualKeyboard(active_win, dummy_entry, on_close=on_keyboard_closed)
-    dialog.present()
+    present_dialog(dialog)
 
 
 def _open_context_menu(self):
@@ -664,16 +728,6 @@ def _open_context_menu(self):
         if slot:
             self.on_carrousel_slot_right_click(slot)
             active_menu = getattr(self, "context_menu", None)
-
-    elif isinstance(focused, Gtk.ListBoxRow):
-        listbox = focused.get_parent()
-        listbox.select_row(focused)
-
-        menu = getattr(self, "category_context_menu", None)
-        if menu:
-            menu.set_parent(focused)
-            menu.popup()
-            active_menu = menu
 
     if not active_menu:
         return
@@ -916,33 +970,44 @@ def activate_focused_widget(self):
         return
 
     if isinstance(focused, (Gtk.Entry, Gtk.Text)):
-        parent = focused.get_root()
+        window = focused.get_root()
+        pages = getattr(window, "pages", None)
+        parent = pages[-1] if pages else window
+        parent = getattr(parent, "dialog", parent)
         fetch_suggestions = None
         on_suggestion_selected = None
         entry_title = getattr(parent, "entry_title", None)
-        is_title_suggestion_field = (
+        entry_epic_title = getattr(parent, "entry_epic_title", None)
+        is_steamgriddb_title = (
             entry_title is not None
             and (focused is entry_title or focused.is_ancestor(entry_title))
             and getattr(parent, "steamgriddb_enabled", False)
         )
+        is_epic_title = entry_epic_title is not None and (focused is entry_epic_title or focused.is_ancestor(entry_epic_title))
+        is_title_suggestion_field = is_steamgriddb_title or is_epic_title
         if is_title_suggestion_field:
-            fetch_suggestions = parent.fetch_title_suggestions_for_keyboard
-            on_suggestion_selected = parent.on_keyboard_suggestion_selected
+            if is_epic_title:
+                fetch_suggestions = parent.fetch_epic_suggestions_for_keyboard
+                on_suggestion_selected = parent.on_keyboard_epic_selected
+                popover = parent.popover_epic_title
+            else:
+                fetch_suggestions = parent.fetch_title_suggestions_for_keyboard
+                on_suggestion_selected = parent.on_keyboard_suggestion_selected
+                popover = getattr(parent, "popover_suggestion", None)
             parent._virtual_keyboard_active_for_title = True
-            popover = getattr(parent, "popover_suggestion", None)
             if popover is not None:
                 popover.popdown()
 
         def on_keyboard_closed():
             if is_title_suggestion_field:
                 parent._virtual_keyboard_active_for_title = False
-            parent.present()
+            window.present()
 
         dialog = VirtualKeyboard(
-            parent, focused, on_close=on_keyboard_closed,
+            window, focused, on_close=on_keyboard_closed,
             fetch_suggestions=fetch_suggestions, on_suggestion_selected=on_suggestion_selected
         )
-        dialog.present()
+        present_dialog(dialog)
 
     elif type(focused).__name__ == "GtkModelButton":
         focused.emit("clicked")
@@ -986,14 +1051,11 @@ def activate_focused_widget(self):
             else:
                 self.button_play.emit("clicked")
 
-    elif (getattr(active_window, "interface_mode", None) in ("Covers", "Carrousel")
-          and getattr(active_window, "steamgriddb_enabled", False)
-          and focused is getattr(active_window, "banner_preview1", None)):
-        show_steamgriddb_picker(active_window, "banner")
-
     elif type(focused).__name__ == "GtkColorSwatch":
         chooser = focused.get_ancestor(Gtk.ColorChooser)
-        if chooser:
+        if chooser and focused.get_name() == "add-color-button":
+            chooser.set_property("show-editor", True)
+        elif chooser:
             chooser.set_rgba(focused.get_property("rgba"))
 
     elif list_base_view := _find_list_base_view(focused):

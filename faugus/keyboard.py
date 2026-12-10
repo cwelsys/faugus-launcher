@@ -1,7 +1,8 @@
+import threading
 import gi
 gi.require_version('Gtk', '4.0')
 from gi.repository import Gtk, GLib
-from faugus.utils import hide_dialog_action_area, add_css_once, destroy_and_release, run_in_background, apply_titlebar_preference, widget_children
+from faugus.utils import add_css_once, destroy_and_release, run_in_background, idle_add_while_open, widget_children, ListScroll, style_list
 
 LAYOUT_LOWER = [
     [("1", 1), ("2", 1), ("3", 1), ("4", 1), ("5", 1), ("6", 1), ("7", 1), ("8", 1), ("9", 1), ("0", 1), ("-", 1), ("=", 1), ("Back", 2)],
@@ -30,9 +31,7 @@ LAYOUT_SYMBOLS = [
 
 class VirtualKeyboard(Gtk.Dialog):
     def __init__(self, parent, entry, on_close=None, fetch_suggestions=None, on_suggestion_selected=None):
-        super().__init__(title="Faugus", transient_for=parent, modal=True)
-        apply_titlebar_preference(self)
-        hide_dialog_action_area(self)
+        super().__init__(title=_("Virtual Keyboard"), transient_for=parent)
 
         self.entry = entry
         self.on_close = on_close
@@ -43,12 +42,12 @@ class VirtualKeyboard(Gtk.Dialog):
         self.on_suggestion_selected = on_suggestion_selected
         self._suggestion_source = None
         self._suggestion_programmatic = False
+        self.closed_event = threading.Event()
 
-        self.set_resizable(False)
-        self.add_css_class("tv-keyboard")
         self.apply_css()
 
         vbox = self.get_content_area()
+        vbox.add_css_class("tv-keyboard")
         vbox.set_spacing(10)
         vbox.set_margin_start(10)
         vbox.set_margin_end(10)
@@ -58,14 +57,16 @@ class VirtualKeyboard(Gtk.Dialog):
         if fetch_suggestions:
             self.listbox_suggestions = Gtk.ListBox()
             self.listbox_suggestions.set_selection_mode(Gtk.SelectionMode.NONE)
+            self.listbox_suggestions.set_valign(Gtk.Align.END)
             self.listbox_suggestions.add_css_class("tv-keyboard-suggestions")
             self.listbox_suggestions.connect("row-activated", self.on_suggestion_row_activated)
 
-            self.suggestions_scroll = Gtk.ScrolledWindow()
+            self.suggestions_scroll = ListScroll()
             self.suggestions_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
             self.suggestions_scroll.set_min_content_height(200)
             self.suggestions_scroll.set_max_content_height(200)
             self.suggestions_scroll.set_child(self.listbox_suggestions)
+            style_list(self.suggestions_scroll)
             vbox.append(self.suggestions_scroll)
 
         self.entry_display = Gtk.Entry()
@@ -177,9 +178,12 @@ class VirtualKeyboard(Gtk.Dialog):
         def fire():
             self._suggestion_source = None
 
+            closed_event = self.closed_event
+            fetch_suggestions = self.fetch_suggestions
+
             def worker():
-                items = self.fetch_suggestions(term) or []
-                GLib.idle_add(self.populate_suggestions, term, items)
+                items = fetch_suggestions(term) or []
+                idle_add_while_open(closed_event, self.populate_suggestions, term, items)
 
             run_in_background(worker)
             return False
@@ -207,13 +211,9 @@ class VirtualKeyboard(Gtk.Dialog):
             row.suggestion_value = item["value"]
             self.listbox_suggestions.append(row)
 
-        def scroll_to_bottom():
-            adjustment = self.suggestions_scroll.get_vadjustment()
-            adjustment.set_value(adjustment.get_upper() - adjustment.get_page_size())
-            return False
-
-        GLib.idle_add(scroll_to_bottom)
-
+        adjustment = self.suggestions_scroll.get_vadjustment()
+        adjustment.set_upper(max(self.listbox_suggestions.measure(Gtk.Orientation.VERTICAL, -1)[1], adjustment.get_page_size()))
+        adjustment.set_value(adjustment.get_upper() - adjustment.get_page_size())
         return False
 
     def on_suggestion_row_activated(self, listbox, row):
@@ -285,12 +285,13 @@ class VirtualKeyboard(Gtk.Dialog):
         self._close()
 
     def on_response(self, dialog, response_id):
-        if response_id == Gtk.ResponseType.CANCEL:
-            self.entry.set_text(self.original_text)
-            self.entry_display.set_text(self.original_text)
         self._close()
 
     def _close(self):
+        self.closed_event.set()
+        if self._suggestion_source:
+            GLib.source_remove(self._suggestion_source)
+            self._suggestion_source = None
         callback = self.on_close
         destroy_and_release(self)
         if callback:
