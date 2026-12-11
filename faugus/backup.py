@@ -42,6 +42,13 @@ from faugus.backup_daemon import (
 _ = setup_gettext('faugus-launcher')
 
 
+class TimeField(Gtk.Box):
+    __gtype_name__ = "FaugusTimeField"
+
+
+TimeField.set_css_name("entry")
+
+
 def enable_cursor_cell_highlight(treeview):
     def get_highlight_rgba(tv):
         found, rgba = tv.get_style_context().lookup_color("theme_selected_bg_color")
@@ -63,6 +70,7 @@ def enable_cursor_cell_highlight(treeview):
         row_path = model.get_path(it)
         is_cursor = (
             tv.has_focus()
+            and tv.get_root().get_focus_visible()
             and cursor_path is not None
             and cursor_path.to_string() == row_path.to_string()
             and cursor_column is col
@@ -76,19 +84,24 @@ def enable_cursor_cell_highlight(treeview):
 
     treeview.connect("cursor-changed", lambda tv: tv.queue_draw())
 
-    focus_controller = Gtk.EventControllerFocus()
-    focus_controller.connect("enter", lambda c: c.get_widget().queue_draw())
-    focus_controller.connect("leave", lambda c: c.get_widget().queue_draw())
-    treeview.add_controller(focus_controller)
+    def on_state_flags_changed(tv, _previous_flags):
+        if tv.get_state_flags() & Gtk.StateFlags.ACTIVE:
+            tv.unset_state_flags(Gtk.StateFlags.ACTIVE)
+        tv.queue_draw()
+
+    treeview.connect("state-flags-changed", on_state_flags_changed)
 
 
 def load_header_focus_css():
     add_css_once(
         "header_focus_highlight",
         """
-        button.header-focus-highlight {
+        button.header-focus-highlight:focus-visible {
             background-color: @theme_selected_bg_color;
             color: @theme_selected_fg_color;
+        }
+        treeview.view check {
+            transition: none;
         }
         """,
         Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
@@ -121,7 +134,20 @@ class _RowCapMixin:
 
     def _apply_row_cap(self):
         self.scrolled_window.set_max_content_height(self._max_height_for_rows(10))
+        self._align_toggle_cells()
         return False
+
+    def _align_toggle_cells(self):
+        for column in self.treeview.get_columns():
+            header = column.get_widget()
+            check = header if isinstance(header, Gtk.CheckButton) else header and header.get_first_child()
+            if not isinstance(check, Gtk.CheckButton):
+                continue
+            found, bounds = check.get_first_child().compute_bounds(self.treeview)
+            if found:
+                offset = bounds.get_x() - self.treeview.get_cell_area(Gtk.TreePath.new_first(), column).x
+                column.get_cells()[0].set_property("xpad", max(0, round(offset)))
+        self.treeview.queue_resize()
 
     def cancel(self):
         self.cancelled = True
@@ -686,7 +712,8 @@ class BackupWindow(Gtk.Box):
 
         self.insert_action_group("backupfreq", self.backupfreq_actions)
 
-        self.box_time = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.box_time = TimeField(orientation=Gtk.Orientation.HORIZONTAL)
+        self.box_time.add_css_class("time-field")
 
         def format_two_digits(spin):
             spin.set_text(f"{int(spin.get_value()):02d}")
@@ -698,6 +725,7 @@ class BackupWindow(Gtk.Box):
             spin.set_wrap(True)
             spin.set_width_chars(2)
             spin.set_max_width_chars(2)
+            spin.get_delegate().set_max_length(2)
             spin.add_css_class("compact-time-spin")
             spin.set_alignment(0.5)
             for child in widget_children(spin):
@@ -864,8 +892,7 @@ class BackupWindow(Gtk.Box):
     def update_ui_state(self):
         is_active = self.backup_frequency != 'disabled'
 
-        self.spin_hour.set_sensitive(is_active)
-        self.spin_minute.set_sensitive(is_active)
+        self.box_time.set_sensitive(is_active)
 
     def on_browse_clicked(self, widget):
         filechooser = new_file_chooser(
