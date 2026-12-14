@@ -163,6 +163,12 @@ class FaugusApp(Gtk.Application):
         self.window.present()
 
 
+def remember_store_library(store_id, path):
+    cfg = ConfigManager()
+    cfg.set_value(STORES[store_id]["library_config"], path)
+    cfg.save_config()
+
+
 def umu_tool_command(tool, runner=None, prefix=None, log_dir=None):
     parts = []
     if log_dir:
@@ -3524,7 +3530,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
 
     def restore_window_size(self, size):
         self._fit_size = None
-        if not (self.is_maximized() or self.is_fullscreen()):
+        if not (self.get_resizable() and (self.is_maximized() or self.is_fullscreen())):
             width, height = size
             monitor = self.get_display().get_monitor_at_surface(self.get_surface()) if self.get_surface() else None
             if monitor is not None:
@@ -5671,7 +5677,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
     def fit_page(self):
         if self.window_controls is not None:
             self.page_card.set_margin_top(self.window_controls.measure(Gtk.Orientation.VERTICAL, -1)[1] + 10)
-        if self.is_maximized() or self.is_fullscreen():
+        if self.get_resizable() and (self.is_maximized() or self.is_fullscreen()):
             return
         backdrop = self.page_card.get_parent()
         base_width, base_height = self._pages_prev_size
@@ -6155,6 +6161,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
 
         edit_game_dialog.checkbox_sdl.set_active(game.sdl_enabled == True)
         edit_game_dialog.checkbox_no_sleep.set_active(game.no_sleep == True)
+        edit_game_dialog.checkbox_cloud_saves.set_active(bool(game.cloud_saves))
         edit_game_dialog.checkbox_discord_rpc.set_active(game.discord_rpc == True)
         edit_game_dialog.checkbox_wayland.set_active(game.wayland == True)
         edit_game_dialog.checkbox_wow64.set_active(game.wow64 == True)
@@ -6451,10 +6458,12 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
                 wayland=wayland,
                 wow64=wow64,
                 gpu=gpu,
+                cloud_saves=launcher_id in STORES and add_game_dialog.checkbox_cloud_saves.get_active(),
             )
             if launcher_id in STORES:
                 setattr(game, STORES[launcher_id]["field"], add_game_dialog.store_app)
                 setattr(game, STORES[launcher_id]["library_field"], add_game_dialog.entry_store_library.get_text())
+                remember_store_library(launcher_id, add_game_dialog.entry_store_library.get_text())
 
             desktop_shortcut_state = add_game_dialog.checkbox_shortcut_desktop.get_active()
             appmenu_shortcut_state = add_game_dialog.checkbox_shortcut_appmenu.get_active()
@@ -6749,6 +6758,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             game.lossless_hdr = edit_game_dialog.lossless_hdr
             game.lossless_present = edit_game_dialog.lossless_present
             game.no_sleep = edit_game_dialog.checkbox_no_sleep.get_active()
+            game.cloud_saves = edit_game_dialog.checkbox_cloud_saves.get_active()
             game.discord_rpc = edit_game_dialog.checkbox_discord_rpc.get_active()
             game.steamgriddb_id = edit_game_dialog._steamgriddb_suggestion_id or ""
 
@@ -6783,8 +6793,9 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
                 game.runner = "Steam"
                 game.steam_user = edit_game_dialog.combobox_steam_user.get_active_id()
             store_id = game_store(game)
-            if store_id and not store_installed_game(game):
+            if store_id:
                 setattr(game, STORES[store_id]["library_field"], edit_game_dialog.entry_store_library.get_text())
+                remember_store_library(store_id, edit_game_dialog.entry_store_library.get_text())
 
             desktop_shortcut_state = edit_game_dialog.checkbox_shortcut_desktop.get_active()
             appmenu_shortcut_state = edit_game_dialog.checkbox_shortcut_appmenu.get_active()
@@ -7067,6 +7078,7 @@ class Settings(Gtk.Box):
         ("discord-rpc-enabled", "checkbox_discord_rpc", False),
         ("sdl-enabled", "checkbox_sdl", False),
         ("no-sleep-enabled", "checkbox_no_sleep", False),
+        ("cloud-saves", "checkbox_cloud_saves", True),
         ("splash-window-enabled", "checkbox_splash_window", True),
         ("automatic-updates", "checkbox_automatic_updates", True),
         ("system-tray", "checkbox_system_tray", False),
@@ -7326,6 +7338,8 @@ class Settings(Gtk.Box):
         self.button_winecfg_default.connect("clicked", self.on_button_winecfg_default_clicked)
         self.button_winecfg_default.set_size_request(120, -1)
 
+        self.checkbox_cloud_saves = Gtk.CheckButton(label=_("Cloud Saves"))
+        self.checkbox_cloud_saves.set_tooltip_text(_("Syncs the saves of GOG and Epic Games with the cloud"))
         create_mangohud_gamemode_checkboxes(self)
         self.checkbox_sdl = Gtk.CheckButton(label="SDL")
         self.checkbox_sdl.set_tooltip_text(_("May fix gamepad issues with some games"))
@@ -7424,7 +7438,7 @@ class Settings(Gtk.Box):
                 titled_section(self.label_gpu, (self.combobox_gpu,)),
                 titled_section(self.label_tools, (
                     self.checkbox_mangohud, self.checkbox_gamemode, self.checkbox_discord_rpc, self.checkbox_no_sleep,
-                    self.checkbox_sdl, self.checkbox_wayland, self.checkbox_wow64,
+                    self.checkbox_cloud_saves, self.checkbox_sdl, self.checkbox_wayland, self.checkbox_wow64,
                 ), spacing=4),
             ),
             section_column(
@@ -7994,6 +8008,7 @@ class Game:
         wayland="",
         wow64="",
         gpu="",
+        cloud_saves=True,
     ):
         self.gameid = gameid
         self.title = title
@@ -8037,6 +8052,7 @@ class Game:
         self.wayland = wayland
         self.wow64 = wow64
         self.gpu = gpu
+        self.cloud_saves = cloud_saves
 
 
 class DuplicateDialog(Gtk.Dialog):
@@ -8408,7 +8424,7 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
 
         self.grid_game_arguments = build_grid(margin_bottom=False)
 
-        self.grid_tools = build_grid()
+        self.grid_tools = build_grid(column_homogeneous=True)
 
         add_css_once("addgame_dialog", """
         .add-game-media-button {
@@ -8598,6 +8614,9 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         self.entry_game_arguments = Gtk.Entry()
         self.entry_game_arguments.set_tooltip_text("-d3d11 -fullscreen")
 
+        self.checkbox_cloud_saves = Gtk.CheckButton(label=_("Cloud Saves"))
+        self.checkbox_cloud_saves.set_tooltip_text(_("Syncs the saves of GOG and Epic Games with the cloud"))
+        self.checkbox_cloud_saves.set_visible(False)
         create_mangohud_gamemode_checkboxes(self)
         self.checkbox_sdl = Gtk.CheckButton(label="SDL")
         self.checkbox_sdl.set_tooltip_text(_("May fix gamepad issues with some games"))
@@ -8617,11 +8636,6 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         self.button_winetricks = Gtk.Button(label="Winetricks")
         self.button_winetricks.set_size_request(120, -1)
         self.button_winetricks.connect("clicked", self.on_button_winetricks_clicked)
-
-        self.button_run = Gtk.Button(label=_("Run"))
-        self.button_run.set_size_request(120, -1)
-        self.button_run.connect("clicked", self.on_button_run_clicked)
-        self.button_run.set_tooltip_text(_("Run a file in the prefix"))
 
         self.label_shortcut = Gtk.Label(label=_("Shortcut"))
         self.label_shortcut.set_margin_start(10)
@@ -8911,13 +8925,12 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         self.checkbox_discord_rpc.set_hexpand(True)
         self.grid_tools.attach(self.checkbox_no_sleep, 0, 3, 1, 1)
         self.checkbox_no_sleep.set_hexpand(True)
-        self.grid_tools.attach(self.checkbox_sdl, 0, 4, 1, 1)
-        self.checkbox_sdl.set_hexpand(True)
-        self.grid_tools.attach(self.checkbox_wayland, 2, 0, 1, 1)
-        self.grid_tools.attach(self.checkbox_wow64, 2, 1, 1, 1)
-        self.grid_tools.attach(self.button_winetricks, 2, 2, 1, 1)
-        self.grid_tools.attach(self.button_winecfg, 2, 3, 1, 1)
-        self.grid_tools.attach(self.button_run, 2, 4, 1, 1)
+        self.grid_tools.attach(self.checkbox_cloud_saves, 1, 0, 1, 1)
+        self.grid_tools.attach(self.checkbox_sdl, 1, 0, 1, 1)
+        self.grid_tools.attach(self.checkbox_wayland, 1, 1, 1, 1)
+        self.grid_tools.attach(self.checkbox_wow64, 1, 2, 1, 1)
+        self.grid_tools.attach(self.button_winetricks, 0, 4, 1, 1)
+        self.grid_tools.attach(self.button_winecfg, 1, 4, 1, 1)
 
         box_tools = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         box_tools.append(self.grid_gpu)
@@ -8970,6 +8983,7 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         self.checkbox_mangohud.set_active(self.default_mangohud)
         self.checkbox_gamemode.set_active(self.default_gamemode)
         self.checkbox_no_sleep.set_active(self.default_no_sleep)
+        self.checkbox_cloud_saves.set_active(self.default_cloud_saves)
         self.checkbox_discord_rpc.set_active(self.default_discord_rpc)
         self.checkbox_sdl.set_active(self.default_sdl_enabled)
         self.checkbox_wayland.set_active(self.default_wayland)
@@ -9528,6 +9542,7 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         self.checkbox_gamemode.set_active(self.default_gamemode)
         self.checkbox_sdl.set_active(self.default_sdl_enabled)
         self.checkbox_no_sleep.set_active(self.default_no_sleep)
+        self.checkbox_cloud_saves.set_active(self.default_cloud_saves)
         self.checkbox_discord_rpc.set_active(self.default_discord_rpc)
         self.checkbox_wayland.set_active(self.default_wayland)
         self.checkbox_wow64.set_active(self.default_wow64)
@@ -9575,10 +9590,16 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         self.grid_prefix.set_visible(False)
         self.button_winetricks.set_visible(False)
         self.button_winecfg.set_visible(False)
-        self.button_run.set_visible(False)
         self.checkbox_wayland.set_visible(False)
         self.checkbox_wow64.set_visible(False)
         self.checkbox_sdl.set_visible(False)
+        self.checkbox_cloud_saves.set_visible(active_id in STORES)
+        right_column = [self.checkbox_sdl, self.checkbox_wayland, self.checkbox_wow64]
+        if active_id in STORES:
+            right_column.insert(0, self.checkbox_cloud_saves)
+        for row, widget in enumerate(right_column):
+            self.grid_tools.remove(widget)
+            self.grid_tools.attach(widget, 1, row, 1, 1)
         self.checkbox_no_sleep.set_visible(True)
         self.checkbox_shortcut_steam.set_visible(True)
         self.combobox_steam_shortcut_user.set_visible(True)
@@ -9596,7 +9617,6 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
             self.grid_prefix.set_visible(True)
             self.button_winetricks.set_visible(True)
             self.button_winecfg.set_visible(True)
-            self.button_run.set_visible(True)
             self.checkbox_wayland.set_visible(True)
             self.checkbox_wow64.set_visible(True)
             self.checkbox_sdl.set_visible(True)
@@ -9624,7 +9644,6 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
             self.grid_prefix.set_visible(True)
             self.button_winetricks.set_visible(True)
             self.button_winecfg.set_visible(True)
-            self.button_run.set_visible(True)
             self.checkbox_wayland.set_visible(True)
             self.checkbox_wow64.set_visible(True)
             self.checkbox_sdl.set_visible(True)
@@ -9634,7 +9653,6 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
             self.grid_prefix.set_visible(True)
             self.button_winetricks.set_visible(True)
             self.button_winecfg.set_visible(True)
-            self.button_run.set_visible(True)
             self.checkbox_wayland.set_visible(True)
             self.checkbox_wow64.set_visible(True)
             self.checkbox_sdl.set_visible(True)
@@ -9798,14 +9816,10 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
 
     def update_store_library(self, app, saved=""):
         installed = self.store_installed(app)
-        if installed:
-            self.entry_store_library.set_text(installed.get("install_path", ""))
-            self.grid_store_library.set_tooltip_text(_("Already installed in this location"))
-        else:
-            self.entry_store_library.set_text(expand_path(saved) or os.path.expanduser("~/Games"))
-            self.grid_store_library.set_tooltip_text(None)
-        self.entry_store_library.set_sensitive(installed is None)
-        self.button_store_library.set_sensitive(installed is None)
+        installed_dir = os.path.dirname(installed.get("install_path", "")) if installed else ""
+        store = STORES.get(self.combobox_launcher.get_active_id())
+        default = ConfigManager().config.get(store["library_config"], "") if store else ""
+        self.entry_store_library.set_text(expand_path(saved) or installed_dir or expand_path(default) or os.path.expanduser("~/Games"))
 
     def on_button_store_library_clicked(self, widget):
         filechooser = new_file_chooser(
@@ -9867,6 +9881,7 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         self.default_gamemode = cfg.config.get('gamemode') == 'True'
         self.default_sdl_enabled = cfg.config.get('sdl-enabled') == 'True'
         self.default_no_sleep = cfg.config.get('no-sleep-enabled') == 'True'
+        self.default_cloud_saves = cfg.config.get('cloud-saves', 'True') == 'True'
         self.default_discord_rpc = cfg.config.get('discord-rpc-enabled') == 'True'
         self.default_wayland = cfg.config.get('wayland') == 'True'
         self.default_wow64 = cfg.config.get('wow64') == 'True'
@@ -9878,59 +9893,6 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
     def record_created_prefix(self, prefix):
         if prefix and os.path.isdir(prefix) and prefix not in self.created_prefixes:
             self.created_prefixes.append(prefix)
-
-    def on_button_run_clicked(self, widget):
-        if not self.validate_fields(entry="prefix"):
-            return
-
-        filechooser = new_file_chooser(
-            self,
-            _("Select a file to run in the prefix"),
-            Gtk.FileChooserAction.OPEN,
-        )
-        set_file_chooser_start_folder(filechooser, "run_in_prefix")
-
-        add_windows_file_filters(filechooser)
-
-        def on_response(dialog_fc, response):
-            if response == Gtk.ResponseType.ACCEPT:
-                file_run = dialog_fc.get_file().get_path()
-                title = self.entry_title.get_text()
-                prefix = expand_path(self.entry_prefix.get_text())
-                title_formatted = format_title(title)
-                runner = self.combobox_runner.get_active_id()
-                game_directory = os.path.dirname(file_run)
-                cwd = game_directory if game_directory and os.path.isdir(game_directory) else None
-                escaped_file_run = file_run.replace("'", "'\\''")
-                command_parts = []
-
-                if title_formatted:
-                    command_parts.append(f"LOG_DIR={title_formatted}")
-                if prefix:
-                    command_parts.append(f"WINEPREFIX='{prefix}'")
-                if runner:
-                    command_parts.append(f"PROTONPATH='{resolve_protonpath(runner)}'")
-                if escaped_file_run.endswith(".reg"):
-                    command_parts.append(f"'{UMU_RUN}' regedit '{escaped_file_run}'")
-                else:
-                    command_parts.append(f"'{UMU_RUN}' '{escaped_file_run}'")
-
-                command = ' '.join(command_parts)
-                cmd = (sys.executable, "-m", "faugus.runner", command)
-
-                closed_event = self.closed_event
-
-                def run_command():
-                    process = subprocess.Popen(cmd, cwd=cwd, env=subprocess_env())
-                    process.wait()
-                    idle_add_while_open(closed_event, self.record_created_prefix, prefix)
-
-                run_in_background(run_command)
-
-            destroy_and_release(dialog_fc)
-
-        filechooser.connect("response", on_response)
-        filechooser.present()
 
     def on_button_installer_clicked(self, widget):
         if not self.validate_fields(entry="prefix"):

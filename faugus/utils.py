@@ -2311,12 +2311,12 @@ def uninstall_epic_app(app_name):
 
 STORES = {
     "egs": {
-        "field": "epic_app", "library_field": "epic_library", "ensure": ensure_legendary,
+        "field": "epic_app", "library_field": "epic_library", "library_config": "epic-library", "ensure": ensure_legendary,
         "account": read_epic_account, "library": read_epic_library, "logout": logout_epic_account,
         "installed": epic_installed_game, "uninstall": uninstall_epic_app, "login": "--epic-login",
     },
     "gog_games": {
-        "field": "gog_app", "library_field": "gog_library", "ensure": ensure_gogdl,
+        "field": "gog_app", "library_field": "gog_library", "library_config": "gog-library", "ensure": ensure_gogdl,
         "account": read_gog_account, "library": read_gog_library, "logout": logout_gog_account,
         "installed": gog_installed_game, "uninstall": uninstall_gog_game, "login": "--gog-login",
     },
@@ -2354,7 +2354,7 @@ GAME_FIELDS = [
     "steamgriddb_id", "pre_launch", "post_launch",
     "steam_user", "disable_umu", "runtime", "last_played", "discord_rpc",
     "epic_app", "epic_library", "gog_app", "gog_library",
-    "wayland", "wow64", "gpu",
+    "wayland", "wow64", "gpu", "cloud_saves",
 ]
 
 
@@ -2370,6 +2370,7 @@ def game_to_save_dict(game):
             "discord_rpc": True if game.discord_rpc else "",
             "wayland": True if game.wayland else "",
             "wow64": True if game.wow64 else "",
+            "cloud_saves": True if game.cloud_saves else "",
             "addapp_enabled": "addapp_enabled" if game.addapp_enabled else "",
             "disable_umu": True if game.disable_umu else ""}
 
@@ -2377,7 +2378,7 @@ def game_to_save_dict(game):
 def prepare_game_kwargs(data):
     defaults = {f: "" for f in GAME_FIELDS}
     defaults.update({"playtime": 0, "hidden": False, "no_sleep": False,
-                     "category": False})
+                     "category": False, "cloud_saves": True})
     return {f: data.get(f, defaults[f]) for f in GAME_FIELDS}
 
 
@@ -2774,6 +2775,7 @@ class LosslessPanel:
             orientation=Gtk.Orientation.HORIZONTAL,
             adjustment=Gtk.Adjustment(value=100, lower=25, upper=100, step_increment=1))
         self.scale_flow.set_digits(0)
+        self.scale_flow.set_draw_value(True)
         self.scale_flow.set_hexpand(True)
         self.scale_flow.set_value_pos(Gtk.PositionType.RIGHT)
         self.scale_flow.set_tooltip_text(_("Lower the internal motion estimation resolution"))
@@ -3748,6 +3750,29 @@ class FaugusDonate(HiDpiMixin):
 
         dialog.connect("response", on_dialog_response)
         dialog.present()
+
+    def run(self):
+        self.loop.run()
+
+
+class FaugusSaveConflict:
+    def __init__(self, title):
+        apply_runner_theme(_load_config())
+        load_frame_css()
+        self.loop = GLib.MainLoop()
+        show_message_dialog(
+            _("The local saves of %s are different from the cloud saves.") % title,
+            _("Which saves do you want to keep?"),
+            confirm_label=_("Keep cloud saves"),
+            cancel_label=_("Keep local saves"),
+            callback=self.on_response,
+            title=_("Save conflict"),
+        )
+
+    def on_response(self, cloud):
+        if cloud:
+            print("cloud", flush=True)
+        self.loop.quit()
 
     def run(self):
         self.loop.run()

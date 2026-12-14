@@ -83,7 +83,7 @@ def warm_up_gpu():
 
 
 STATUS_LINE = re.compile(
-    "Downloading|Updating|UMU-Launcher|Legendary|GOGDL|BattlEye|Easy Anti-Cheat|Proton Voice Files|"
+    "Downloading|Updating|UMU-Launcher|Legendary|GOGDL|Epic Integration|BattlEye|Easy Anti-Cheat|Proton Voice Files|"
     "GE-Proton|Proton-CachyOS|DW-Proton|Proton-Wineland|steamrt3|steamrt4|SteamLinuxRuntime"
 )
 
@@ -217,6 +217,8 @@ class FaugusRun:
         self.store_process = None
         self.store_stopped = False
         self.store_repair = False
+        self.gog_saves = []
+        self.epic_save = ""
 
         self.load_config()
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, lambda: self.on_process_exit(None, None))
@@ -256,6 +258,8 @@ class FaugusRun:
         _env_set.discard("EPIC_APP")
         self.gog_app = os.environ.pop("GOG_APP", "")
         _env_set.discard("GOG_APP")
+        self.cloud_saves = os.environ.pop("CLOUD_SAVES", "")
+        _env_set.discard("CLOUD_SAVES")
 
         gpu = next((g for g in get_gpus() if g["slot"] == os.environ.get("FAUGUS_GPU")), None)
         if gpu:
@@ -361,6 +365,7 @@ class FaugusRun:
             "voices": [os.path.join(VOICES_DIR, "en_US-libritts_r-medium.onnx")],
             "legendary": [LEGENDARY],
             "gogdl": [GOGDL],
+            "epic-integration": [FAKE_EPIC_EXE],
         }
         self.components = [name for name, wanted in (
             ("umu", not os.environ.get("DISABLE_UMU")),
@@ -368,6 +373,7 @@ class FaugusRun:
             ("voices", windows),
             ("legendary", bool(self.epic_app)),
             ("gogdl", bool(self.gog_app)),
+            ("epic-integration", bool(self.epic_app) and windows),
         ) if wanted]
         self.components_exists = all(os.path.exists(f) for name in self.components for f in component_files[name])
 
@@ -571,6 +577,10 @@ class FaugusRun:
         self.store_process = None
         return process, error
 
+    def installed_in_library(self, installed, library):
+        path = os.path.normpath(installed.get("install_path", ""))
+        return os.path.isdir(path) and (not library or os.path.normpath(library) in (path, os.path.dirname(path)))
+
     def store_install_candidates(self, library, folder):
         candidates = [os.path.join(library, folder)]
         if os.path.basename(os.path.normpath(library)) == folder:
@@ -583,18 +593,23 @@ class FaugusRun:
         else:
             self.show_message(_("%s was repaired") % self.title)
 
-    def insert_game_command(self, exe, arguments):
+    def insert_game_command(self, exe, arguments, wrapper=None):
         self.exe = os.path.basename(exe).lower()
         tokens = shlex.split(self.message)
         position = tokens.index(UMU_RUN) + 1 if UMU_RUN in tokens else len(tokens)
-        tokens[position:position] = [exe] + arguments
+        tokens[position:position] = ([wrapper] if wrapper else []) + [exe] + arguments
         self.message = shlex.join(tokens)
         return True
 
     def prepare_epic_game(self, start_and_watch, force_off):
         self.clear_stop_request()
         library = self.store_library("epic_library")
-        installed = epic_installed_game(self.epic_app) or self.import_epic_game(start_and_watch, library)
+        installed = epic_installed_game(self.epic_app)
+        if installed and not self.installed_in_library(installed, library):
+            subprocess.run([LEGENDARY, "-y", "uninstall", self.epic_app, "--keep-files", "--skip-uninstaller"],
+                           capture_output=True, env=child_env())
+            installed = None
+        installed = installed or self.import_epic_game(start_and_watch, library)
         command = None
         if not installed:
             command = [LEGENDARY, "-y", "install", self.epic_app, "--skip-sdl", "--skip-dlcs"]
@@ -620,6 +635,14 @@ class FaugusRun:
             if not installed:
                 self.show_store_status(_("Installed"), progress=False)
 
+        installed = epic_installed_game(self.epic_app)
+        self.setup_epic_prefix(start_and_watch, installed)
+        self.epic_save = self.epic_save_path(installed) if self.cloud_saves else ""
+        if self.epic_save:
+            if self.splash_process or self.splash_allowed:
+                self.show_store_status(_("Syncing saves"))
+            self.sync_epic_saves("--skip-upload")
+
         params = None
         error = ""
         for offline in ([], ["--offline"]):
@@ -644,7 +667,68 @@ class FaugusRun:
         working_directory = params.get("working_directory") or params.get("game_directory")
         if working_directory and os.path.isdir(working_directory):
             os.chdir(working_directory)
-        return self.insert_game_command(exe, arguments)
+        metadata = load_json_file(os.path.join(LEGENDARY_CONFIG, "metadata", f"{self.epic_app}.json"), {})
+        wrapper = None
+        if metadata.get("metadata", {}).get("developer") == "Rockstar Games" and os.path.exists(FAKE_EPIC_EXE):
+            wrapper = FAKE_EPIC_EXE
+        return self.insert_game_command(exe, arguments, wrapper)
+
+    def setup_epic_prefix(self, start_and_watch, installed):
+        prefix = os.environ.get("WINEPREFIX")
+        tokens = shlex.split(self.message)
+        if not prefix or UMU_RUN not in tokens:
+            return
+        marker = os.path.join(prefix, "faugus_epic_games.json")
+        done = load_json_file(marker, [])
+        if self.epic_app in done:
+            return
+        runner = tokens[:tokens.index(UMU_RUN) + 1]
+        self.show_store_status(_("Installing prerequisites"))
+        self.run_store_command(start_and_watch, runner + ["reg", "add", "HKEY_CLASSES_ROOT\\com.epicgames.launcher", "/f"])
+        prereq = installed.get("prereq_info") or {}
+        if prereq.get("path"):
+            exe = os.path.join(installed["install_path"], prereq["path"].replace("\\", "/"))
+            self.run_store_command(start_and_watch, runner + [exe] + shlex.split(prereq.get("args") or ""))
+        os.makedirs(prefix, exist_ok=True)
+        with open(marker, "w") as f:
+            json.dump(done + [self.epic_app], f)
+
+    def epic_save_path(self, installed):
+        prefix = os.environ.get("WINEPREFIX")
+        metadata = load_json_file(os.path.join(LEGENDARY_CONFIG, "metadata", f"{self.epic_app}.json"), {})
+        path = metadata.get("metadata", {}).get("customAttributes", {}).get("CloudSaveFolder", {}).get("value")
+        if not prefix or not path:
+            return ""
+        user = os.path.join(prefix, "drive_c", "users", "steamuser")
+        variables = {
+            "installdir": installed["install_path"],
+            "epicid": load_json_file(os.path.join(LEGENDARY_CONFIG, "user.json"), {}).get("account_id", ""),
+            "appdata": os.path.join(user, "AppData", "Local"),
+            "userdir": os.path.join(user, "Documents"),
+            "userprofile": user,
+            "usersavedgames": os.path.join(user, "Saved Games"),
+        }
+        path = re.sub(r"\{(\w+)\}", lambda match: variables.get(match.group(1).lower(), match.group(0)), path.replace("\\", "/"))
+        return "" if "{" in path or "%" in path else os.path.normpath(path)
+
+    def sync_epic_saves(self, action):
+        command = [LEGENDARY, "-y", "sync-saves", self.epic_app, "--save-path", self.epic_save]
+        check = subprocess.run(command + ["--skip-upload", "--skip-download"], capture_output=True, text=True, env=child_env())
+        print(check.stderr, end="")
+        cloud_newer = "Cloud save for" in check.stderr
+        local_newer = "Local save for" in check.stderr
+        if check.returncode != 0 or not (cloud_newer or local_newer):
+            return
+        if action == "--skip-download" and local_newer:
+            choice = action
+        elif "save date: N/A" not in check.stderr:
+            choice = self.ask_save_conflict()
+        elif action == "--skip-upload" and cloud_newer:
+            choice = action
+        else:
+            return
+        result = subprocess.run(command + [choice], capture_output=True, text=True, env=child_env())
+        print(result.stderr, end="")
 
     def import_epic_game(self, start_and_watch, library):
         if not library:
@@ -664,6 +748,8 @@ class FaugusRun:
         library = self.store_library("gog_library") or os.path.expanduser("~/Games")
         gogdl = [GOGDL, "--auth-config-path", GOG_AUTH]
         installed = gog_installed_game(self.gog_app)
+        if installed and not self.installed_in_library(installed, library):
+            installed = set_gog_installed(self.gog_app)
         imported = False
         folder = ""
         if not installed:
@@ -716,7 +802,74 @@ class FaugusRun:
         working_directory = os.path.join(path, (task.get("workingDir") or "").replace("\\", "/"))
         if os.path.isdir(working_directory):
             os.chdir(working_directory)
+        self.gog_saves = self.gog_save_locations(path) if self.cloud_saves else []
+        if self.gog_saves:
+            if self.splash_process or self.splash_allowed:
+                self.show_store_status(_("Syncing saves"))
+            self.sync_gog_saves("--skip-upload")
         return self.insert_game_command(exe, arguments)
+
+    def gog_save_locations(self, install_path):
+        prefix = os.environ.get("WINEPREFIX")
+        manifest = load_json_file(os.path.join(GOG_CONFIG, "heroic_gogdl", "manifests", self.gog_app), {})
+        info = load_json_file(os.path.join(install_path, f"goggame-{self.gog_app}.info"), {})
+        client_id = (manifest.get("version") == 2 and manifest.get("clientId")) or info.get("clientId")
+        if not prefix or not client_id:
+            return []
+        try:
+            import requests
+            response = requests.get(f"https://remote-config.gog.com/components/galaxy_client/clients/{client_id}?component_version=2.0.45", timeout=10)
+            storage = response.json()["content"]["Windows"]["cloudStorage"]
+        except Exception:
+            return []
+        if not storage.get("enabled"):
+            return []
+        user = os.path.join(prefix, "drive_c", "users", "steamuser")
+        folders = {
+            "INSTALL": install_path,
+            "SAVED_GAMES": os.path.join(user, "Saved Games"),
+            "APPLICATION_DATA_LOCAL": os.path.join(user, "AppData", "Local"),
+            "APPLICATION_DATA_LOCAL_LOW": os.path.join(user, "AppData", "LocalLow"),
+            "APPLICATION_DATA_ROAMING": os.path.join(user, "AppData", "Roaming"),
+            "DOCUMENTS": os.path.join(user, "Documents"),
+        }
+        locations = storage.get("locations") or [{
+            "name": "__default",
+            "location": f"<?APPLICATION_DATA_LOCAL?>/GOG.com/Galaxy/Applications/{client_id}/Storage/Shared/Files",
+        }]
+        resolved = []
+        for location in locations:
+            path = location.get("location", "")
+            variables = re.findall(r"<\?(\w+)\?>", path)
+            if not all(name in folders for name in variables):
+                continue
+            for name in variables:
+                path = path.replace(f"<?{name}?>", folders[name])
+            resolved.append((location.get("name", "__default"), os.path.normpath(path.replace("\\", "/"))))
+        return resolved
+
+    def sync_gog_saves(self, action):
+        state = load_json_file(SAVES_STATE, {})
+        for name, path in self.gog_saves:
+            key = f"{self.gog_app}.{name}"
+            command = [GOGDL, "--auth-config-path", GOG_AUTH, "save-sync", path, self.gog_app,
+                       "--os", "windows", "--ts", state.get(key, "0"), "--name", name]
+            result = subprocess.run(command + [action], capture_output=True, text=True, env=child_env())
+            if re.search(r"Files in conflict|Refused to (upload|download) files", result.stderr):
+                result = subprocess.run(command + [self.ask_save_conflict()], capture_output=True, text=True, env=child_env())
+            print(result.stderr, end="")
+            output = result.stdout.split()
+            if result.returncode == 0 and output and re.fullmatch(r"\d+(\.\d+)?", output[-1]) \
+                    and not re.search(r"ERROR|error uploading|failed|Files in conflict|Refused to", result.stderr):
+                state[key] = output[-1]
+        save_json_file(state, SAVES_STATE)
+
+    def ask_save_conflict(self):
+        result = subprocess.run(
+            [sys.executable, "-m", "faugus.runner", "--save-conflict", self.title],
+            stdout=subprocess.PIPE, text=True, env=child_env(),
+        )
+        return "--force-download" if result.stdout.strip() == "cloud" else "--force-upload"
 
     def import_gog_game(self, library, folder):
         if not folder:
@@ -930,7 +1083,7 @@ class FaugusRun:
                     self.show_splash()
 
             component = next((c for c in (
-                "BattlEye and Easy Anti-Cheat", "UMU-Launcher", "Legendary", "GOGDL", "BattlEye", "Easy Anti-Cheat", "GE-Proton",
+                "BattlEye and Easy Anti-Cheat", "UMU-Launcher", "Legendary", "GOGDL", "Epic Integration", "BattlEye", "Easy Anti-Cheat", "GE-Proton",
                 "Proton-CachyOS", "DW-Proton", "Proton-Wineland", "Proton Voice Files",
             ) if c in clean_line), None)
             if component is None and ("steamrt3" in clean_line or "steamrt4" in clean_line or "SteamLinuxRuntime" in clean_line):
@@ -1208,6 +1361,10 @@ class FaugusRun:
                         break
 
         def finish():
+            if self.gog_saves:
+                self.sync_gog_saves("--skip-download")
+            if self.epic_save:
+                self.sync_epic_saves("--skip-download")
             self.close_splash_window()
             if not self.show_regedit_confirmation():
                 self.loop.quit()
@@ -1259,6 +1416,8 @@ def build_launch_command(game):
         command_parts.append(f"EPIC_APP={shlex.quote(epic_app)}")
     if gog_app:
         command_parts.append(f"GOG_APP={shlex.quote(gog_app)}")
+    if (epic_app or gog_app) and game.get("cloud_saves", True):
+        command_parts.append("CLOUD_SAVES=1")
     if gameid:
         command_parts.append(f"LOG_DIR='{gameid}'")
         command_parts.append(f"FAUGUSID={gameid}")
@@ -1328,6 +1487,36 @@ def build_launch_command(game):
     return " ".join(command_parts)
 
 
+def write_taskbar_desktop_file(game):
+    gameid = game.get("gameid", "")
+    wm_class = game_wm_class(game)
+    icon_path = f"{ICONS_DIR}/{gameid}.png"
+    if not wm_class or wm_class == "steam_app_0" or not os.path.isfile(icon_path) or os.path.isfile(appmenu_shortcut_path(gameid)):
+        return None
+
+    if IS_FLATPAK:
+        exec_line = f"flatpak run --command={LAUNCHER_PATH} {APP_ID} {LAUNCHER_MODULE_ARGS}--game {gameid}"
+    else:
+        exec_line = f"{LAUNCHER_PATH} {LAUNCHER_MODULE_ARGS}--game {gameid}"
+
+    path = appmenu_shortcut_path(wm_class)
+    try:
+        os.makedirs(APP_DIR, exist_ok=True)
+        with open(path, "w") as f:
+            f.write(
+                "[Desktop Entry]\n"
+                f"Name={game.get('title', gameid)}\n"
+                f"Exec={exec_line}\n"
+                f"Icon={icon_path}\n"
+                "Type=Application\n"
+                "NoDisplay=true\n"
+                f"StartupWMClass={wm_class}\n"
+            )
+    except OSError:
+        return None
+    return path
+
+
 def load_game_from_json(gameid):
     for game in load_json_file(GAMES_JSON):
         if game.get("gameid") == gameid:
@@ -1373,6 +1562,7 @@ def main():
     parser.add_argument("--donate", action="store_true")
     parser.add_argument("--dialog")
     parser.add_argument("--dialog-detail", default="")
+    parser.add_argument("--save-conflict")
 
     args = parser.parse_args()
 
@@ -1382,6 +1572,8 @@ def main():
         run_window("FaugusDonate")
     elif args.dialog:
         run_window("FaugusMessage", args.dialog, args.dialog_detail)
+    elif args.save_conflict:
+        run_window("FaugusSaveConflict", args.save_conflict)
     elif args.game:
         game = load_game_from_json(args.game)
         if not game:
@@ -1391,7 +1583,12 @@ def main():
         refresh_shortcut_wm_class(game)
         runner = FaugusRun(launch_options, None, game.get("pre_launch", ""), game.get("post_launch", ""), args.game, with_logs=args.logs, title=game.get("title", ""), exe=game.get("path", ""))
         runner.store_repair = args.repair
-        runner.run()
+        taskbar_desktop_file = write_taskbar_desktop_file(game)
+        try:
+            runner.run()
+        finally:
+            if taskbar_desktop_file and os.path.isfile(taskbar_desktop_file):
+                os.remove(taskbar_desktop_file)
     else:
         FaugusRun(args.message, args.command, args.pre_launch, args.post_launch, with_logs=args.logs, title=args.title, exe=args.exe).run()
 

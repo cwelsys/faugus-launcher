@@ -12,6 +12,7 @@ class ConfigManager:
             'discord-rpc-enabled': 'False',
             'sdl-enabled': 'False',
             'no-sleep-enabled': 'False',
+            'cloud-saves': 'True',
             'default-runner': 'Proton-CachyOS Latest',
             'lossless-location': '',
             'gpu': '',
@@ -78,6 +79,8 @@ class ConfigManager:
             'sort': 'alpha',
             'category': 'all',
             'steam-user': 'all',
+            'epic-library': '',
+            'gog-library': '',
         }
 
         self.config = {}
