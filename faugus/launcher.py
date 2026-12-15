@@ -3136,10 +3136,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         scrolled.set_vexpand(True)
         sections.set_margin_end(16)
         scrolled.set_child(sections)
-        scroll_controller = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
-        scroll_controller.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
-        scroll_controller.connect("scroll", self.on_edit_panel_scroll, scrolled)
-        scrolled.add_controller(scroll_controller)
+        self.edit_smooth_scroll = SmoothScroll(self, scrolled, capture_all=True)
 
         button_cancel = Gtk.Button(label=_("Cancel"))
         button_cancel.set_hexpand(True)
@@ -3225,13 +3222,6 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         self.scale_zoom.set_value(values.pop("cover_size"))
         values["grid_max_children_per_line"] = self.grid_max_children_value if self.grid_max_children_enabled else 20
         self.apply_interface_options(**values)
-
-    def on_edit_panel_scroll(self, controller, dx, dy, scrolled):
-        adjustment = scrolled.get_vadjustment()
-        if controller.get_unit() == Gdk.ScrollUnit.WHEEL:
-            dy *= adjustment.get_page_size() ** (2 / 3)
-        adjustment.set_value(adjustment.get_value() + dy)
-        return True
 
     def build_edit_row(self, key, label, modes):
         swatch = Gtk.Box()
@@ -9710,6 +9700,10 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
                        self.label_shortcut, self.grid_shortcut, self.button_ok,
                        *(self.tab_button(name) for name in self.tab_names[1:])):
             widget.set_sensitive(unlocked)
+        ready = bool(account) and not self.editing_store
+        loading = ready and self.store_games.get(store_id) is None
+        self.entry_store_title.set_sensitive(ready and not loading)
+        self.entry_store_title.set_placeholder_text(_("Loading...") if loading else None)
 
     def on_button_store_login_clicked(self, button):
         closed_event = self.closed_event
@@ -9737,7 +9731,7 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         run_in_background(sign_out)
 
     def load_store_games(self, store_id, account):
-        self.store_games[store_id] = []
+        self.store_games[store_id] = None
         closed_event = self.closed_event
 
         def worker():
@@ -9750,6 +9744,7 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         if account != self.store_accounts.get(store_id):
             return False
         self.store_games[store_id] = library
+        self.update_store_login_state()
         if self.popover_store_title.get_visible():
             self.show_store_title_suggestions()
         return False
@@ -9762,7 +9757,7 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         if not self.entry_store_title.get_sensitive():
             return
         text = self.entry_store_title.get_text().strip().lower()
-        games = self.store_games.get(self.combobox_launcher.get_active_id(), [])
+        games = self.store_games.get(self.combobox_launcher.get_active_id()) or []
         self.popover_store_title.populate(
             [{"name": name, "id": app} for app, name in games if text in name.lower()])
 
@@ -9782,7 +9777,7 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
 
     def fetch_store_suggestions_for_keyboard(self, term):
         term = term.lower()
-        games = self.store_games.get(self.combobox_launcher.get_active_id(), [])
+        games = self.store_games.get(self.combobox_launcher.get_active_id()) or []
         return [{"label": name, "value": {"name": name, "id": app}} for app, name in games if term in name.lower()]
 
     def on_keyboard_store_selected(self, item):
@@ -9840,12 +9835,14 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         filechooser.present()
 
     def populate_combobox_with_launchers(self):
-        self.combobox_launcher.append("windows", _("Windows Game"))
-        self.combobox_launcher.append("linux", _("Linux Game"))
-        self.combobox_launcher.append("gog_games", "GOG")
+        self.combobox_launcher.append_header(_("Add a game"))
+        self.combobox_launcher.append("windows", "Windows")
+        self.combobox_launcher.append("linux", "Linux")
         self.combobox_launcher.append("egs", "Epic Games")
-        self.combobox_launcher.append("steam", _("Steam Game"))
+        self.combobox_launcher.append("gog_games", "GOG")
+        self.combobox_launcher.append("steam", "Steam")
         self.combobox_launcher.append_separator()
+        self.combobox_launcher.append_header(_("Install a launcher"))
         self.combobox_launcher.append("amazon", "Amazon Games")
         self.combobox_launcher.append("battle", "Battle.net")
         self.combobox_launcher.append("ea", "EA App")

@@ -572,9 +572,10 @@ SETTLE_THRESHOLD = 0.5
 
 
 class SmoothScroll:
-    def __init__(self, window, scroll_box, flowbox):
+    def __init__(self, window, scroll_box, flowbox=None, capture_all=False):
         self.scroll_box = scroll_box
         self.flowbox = flowbox
+        self.capture_all = capture_all
         self.adjustment = None
         self.target = 0.0
         self.last = 0.0
@@ -637,11 +638,14 @@ class SmoothScroll:
             self.tick = self.scroll_box.add_tick_callback(self.on_tick)
 
     def on_wheel(self, controller, dx, dy):
-        if controller.get_unit() != Gdk.ScrollUnit.WHEEL:
-            return False
         adjustment = self.main_adjustment()
+        if controller.get_unit() != Gdk.ScrollUnit.WHEEL:
+            if self.capture_all:
+                self.stop()
+                adjustment.set_value(adjustment.get_value() + (dx + dy if self.horizontal else dy))
+            return self.capture_all
         if adjustment.get_upper() <= adjustment.get_page_size():
-            return False
+            return self.capture_all
 
         delta = dx + dy if self.horizontal else dy
         step = adjustment.get_page_size() ** (2 / 3)
@@ -650,7 +654,7 @@ class SmoothScroll:
 
     def on_focus_changed(self, window, pspec):
         focused = window.get_focus()
-        if isinstance(focused, Gtk.FlowBoxChild) and focused.get_parent() is self.flowbox:
+        if self.flowbox is not None and isinstance(focused, Gtk.FlowBoxChild) and focused.get_parent() is self.flowbox:
             self.show_child(focused)
 
     def show_child(self, child):
@@ -817,6 +821,7 @@ class IdComboBox(Gtk.DropDown):
         super().__init__()
         self._ids = []
         self._separators = set()
+        self._headers = set()
         self._first_hidden = False
         self._short_label_map = {}
         self._suppress = False
@@ -867,9 +872,10 @@ class IdComboBox(Gtk.DropDown):
         selectable = self.is_item_selectable(position)
         list_item.set_selectable(selectable)
         list_item.set_activatable(selectable)
-        label.set_visible(selectable)
+        label.set_visible(selectable or position in self._headers)
         label.row_classes = (("hidden-combo-row", self._first_hidden and position == 0),
-                             ("separator-combo-row", position in self._separators))
+                             ("separator-combo-row", position in self._separators),
+                             ("header-combo-row", position in self._headers))
         if label.get_root():
             self._apply_row_classes(label)
         elif not getattr(label, "waiting_root", False):
@@ -943,8 +949,16 @@ class IdComboBox(Gtk.DropDown):
         self._separators.add(len(self._ids))
         self.append(None, "")
 
+    def append_header(self, text):
+        add_css_once(
+            "header_combo_row",
+            "listview > row.header-combo-row { min-height: 0px; padding-top: 4px; padding-bottom: 2px; background: none; font-size: 0.85em; font-weight: bold; opacity: 0.6; }",
+        )
+        self._headers.add(len(self._ids))
+        self.append(None, text)
+
     def is_item_selectable(self, index):
-        return index not in self._separators and not (self._first_hidden and index == 0)
+        return index not in self._separators and index not in self._headers and not (self._first_hidden and index == 0)
 
     def remove_all(self):
         n = self._store.get_n_items()
@@ -954,6 +968,7 @@ class IdComboBox(Gtk.DropDown):
             self._suppress = False
         self._ids = []
         self._separators = set()
+        self._headers = set()
         self._short_label_map = {}
 
     def get_active(self):
