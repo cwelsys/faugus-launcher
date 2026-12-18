@@ -34,7 +34,7 @@ sudo dpkg --add-architecture i386
 sudo apt update
 sudo apt install -y wget
 mkdir -p ~/faugus-launcher
-wget -P ~/faugus-launcher https://github.com/Faugus/faugus-launcher/releases/download/2.6.4/faugus-launcher_2.6.4-1_all.deb
+wget -P ~/faugus-launcher https://github.com/Faugus/faugus-launcher/releases/download/2.6.6/faugus-launcher_2.6.6-1_all.deb
 sudo apt install -y ~/faugus-launcher/*.deb
 sudo rm -r ~/faugus-launcher
 ```
@@ -142,10 +142,10 @@ Translations are managed on [Weblate](https://hosted.weblate.org/projects/faugus
   </tr>
   <tr>
     <th>Covers</th>
-    <th>Carrousel</th>
+    <th>Carousel</th>
   </tr>
   <tr>
     <td align="center"><img src="screenshots/main-covers.png" width="100%"></td>
-    <td align="center"><img src="screenshots/main-carrousel.png" width="100%"></td>
+    <td align="center"><img src="screenshots/main-showcase.png" width="100%"></td>
   </tr>
 </table>

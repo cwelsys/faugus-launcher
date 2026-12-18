@@ -149,6 +149,15 @@ def shutdown_gamepad(self):
         self._gamepad_tick_source = None
 
 
+def gamepad_style(device):
+    name = (device.get_name() or "").lower()
+    if any(key in name for key in ("playstation", "dualsense", "dualshock", "sony", "ps3", "ps4", "ps5")):
+        return "playstation"
+    if any(key in name for key in ("nintendo", "switch", "pro controller", "joy-con", "joycon")):
+        return "nintendo"
+    return "xbox"
+
+
 def _attach_device(self, device):
     if device in self.gamepad_devices:
         return
@@ -588,10 +597,17 @@ def _scroll_active_window(self, elapsed):
             adj.set_value(adj.get_value() + delta * abs(delta) * self.scroll_speed * elapsed)
 
 
+def _positional_button(device, button):
+    if button in (RAW_BUTTONS["square"], RAW_BUTTONS["triangle"]) and gamepad_style(device) != "xbox":
+        return RAW_BUTTONS["square"] + RAW_BUTTONS["triangle"] - button
+    return button
+
+
 def _on_button_press(self, event):
     ok, button = event.get_button()
     if not ok:
         return
+    button = _positional_button(event.get_device(), button)
 
     active_win = _usable_window(self)
     if not active_win:
@@ -775,10 +791,10 @@ def _open_context_menu(self):
         self.on_item_right_click(focused, None)
         active_menu = getattr(self, "context_menu", None)
 
-    elif focused is getattr(self, "carrousel_fixed", None):
-        slot = self.get_carrousel_center_slot()
+    elif focused is getattr(self, "carousel_fixed", None):
+        slot = self.get_carousel_center_slot()
         if slot:
-            self.on_carrousel_slot_right_click(slot)
+            self.on_carousel_slot_right_click(slot)
             active_menu = getattr(self, "context_menu", None)
 
     if not active_menu:
@@ -1027,7 +1043,7 @@ def activate_focused_widget(self):
     elif isinstance(focused, Gtk.FlowBoxChild) and hasattr(focused, "gamepad_activate"):
         focused.gamepad_activate()
 
-    elif isinstance(focused, Gtk.FlowBoxChild) or focused is getattr(active_window, "carrousel_fixed", None):
+    elif isinstance(focused, Gtk.FlowBoxChild) or focused is getattr(active_window, "carousel_fixed", None):
         game = self.selected()
         if game:
             if game.gameid in self.running:

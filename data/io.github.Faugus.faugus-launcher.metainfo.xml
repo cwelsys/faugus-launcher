@@ -56,35 +56,36 @@
   <launchable type="desktop-id">io.github.Faugus.faugus-launcher.desktop</launchable>
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/Faugus/faugus-launcher/49fa968b/screenshots/main-list.png</image>
+      <image>https://raw.githubusercontent.com/Faugus/faugus-launcher/541b8289/screenshots/main-list.png</image>
       <caption>Main window: List interface mode</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/Faugus/faugus-launcher/49fa968b/screenshots/main-grid.png</image>
+      <image>https://raw.githubusercontent.com/Faugus/faugus-launcher/541b8289/screenshots/main-grid.png</image>
       <caption>Main window: Grid interface mode</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/Faugus/faugus-launcher/49fa968b/screenshots/main-covers.png</image>
+      <image>https://raw.githubusercontent.com/Faugus/faugus-launcher/541b8289/screenshots/main-covers.png</image>
       <caption>Main window: Covers interface mode</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/Faugus/faugus-launcher/49fa968b/screenshots/main-carrousel.png</image>
-      <caption>Main window: Carrousel interface mode</caption>
+      <image>https://raw.githubusercontent.com/Faugus/faugus-launcher/541b8289/screenshots/main-showcase.png</image>
+      <caption>Main window: Carousel interface mode</caption>
     </screenshot>
   </screenshots>
   <releases>
-    <release version="2.6.4" date="2026-12-09">
+    <release version="2.6.6" date="2026-12-18">
       <description>
         <ul>
-          <li>Added Epic Games playtime sync.</li>
-          <li>Added an edit mode to customize the appearance, with opacity and color options for widgets, background and overview.</li>
-          <li>Windows were restyled and now open as pages inside the main window.</li>
-          <li>The "Backup now" button now shows the backup progress.</li>
-          <li>Closing the window during a backup or a launcher installation now asks for confirmation.</li>
-          <li>Adjusted the platform icons appearance to match the theme.</li>
-          <li>Reduced resource usage by watching running games without polling and animating size changes without per-frame ticks.</li>
-          <li>Removed the warning sound.</li>
-          <li>Other minor visual improvements.</li>
+          <li>Renamed Carrousel mode to Showcase and added a Shelf style.</li>
+          <li>Moved the main controls to a top bar in Grid/Covers/Showcase modes.</li>
+          <li>Added a zoom and fade animation to the game card when it starts or stops.</li>
+          <li>Animated the reordering of games in the Custom sort.</li>
+          <li>Renamed Cloud Saves to Cloud Sync and now it also controls the playtime sync.</li>
+          <li>Epic and GOG games can now be renamed after they are added.</li>
+          <li>Badges and the default widget color now follow the widget settings.</li>
+          <li>Clicking Backup now asks to save changed backup settings.</li>
+          <li>Reverted the game icon on the taskbar.</li>
+          <li>Added WebKit to the Debian and Ubuntu dependencies.</li>
           <li>Updated translations.</li>
         </ul>
       </description>
