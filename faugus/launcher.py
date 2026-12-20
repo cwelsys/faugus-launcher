@@ -4,6 +4,7 @@ import colorsys
 import platform
 import filecmp
 import shutil
+import math
 import subprocess
 import sys
 import threading
@@ -727,9 +728,6 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         return self.overview_text_rgb(self.overview_title_color_mode, self.overview_title_color)
 
     def overview_text_rgb(self, mode, color):
-        if mode == 'none':
-            return None
-
         if mode == 'default':
             return self.get_named_rgb("theme_text_color", fallback=(255, 255, 255))
 
@@ -2045,10 +2043,9 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             box_controls.set_margin_top(10)
             box_controls.set_margin_start(10)
             box_controls.set_margin_end(10)
-            for side in (Gtk.PackType.START, Gtk.PackType.END):
-                controls = self.build_window_controls(side)
-                controls.set_hexpand(True)
-                box_controls.append(controls)
+            self.window_controls_box = box_controls
+            self.moved_window_controls = []
+            self.restore_controls_source = None
             window_controls = Gtk.WindowHandle(child=box_controls, visible=False)
             window_controls.set_valign(Gtk.Align.START)
             self.window_controls_always = False
@@ -3252,7 +3249,6 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             ("custom", _("Custom")),
         )
         text_modes = modes[:3] + (("background", _("Background color")),) + modes[3:]
-        outline_modes = (("none", _("None")),) + text_modes
         self.edit_items = {}
         self.edit_sections = {}
         self._edit_syncing = False
@@ -3272,10 +3268,10 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             ("widgets", _("Widgets"), (("widget_text", _("Text/Icon"), text_modes), ("widget", _("Background"), modes))),
             ("overview", _("Overview"), (
                 ("overview_title", _("Title"), text_modes),
-                ("overview_title_outline", _("Title outline"), outline_modes),
+                ("overview_title_outline", _("Title outline"), text_modes),
                 ("overview_text", _("Details text"), text_modes),
                 ("overview_background", _("Details background"), text_modes),
-                ("overview_details_border", _("Details border"), outline_modes),
+                ("overview_details_border", _("Details border"), text_modes),
             )),
         ):
             rows = [self.build_edit_row(key, label, item_modes) for key, label, item_modes in items]
@@ -3641,7 +3637,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
                 self.load_css_if_changed(item["swatch_provider"], f".edit-mode-swatch {{ background: rgb({r}, {g}, {b}); }}")
             if item["scale"] is not None:
                 item["scale"].set_value(getattr(self, opacity_attr))
-                item["scale"].set_sensitive(mode != "none" and (mode != "default" or key.startswith("overview") or key == "widget"))
+                item["scale"].set_sensitive(mode != "default" or key.startswith("overview") or key == "widget")
         mode = self.interface_mode
         covers_or_carousel = mode in ("Covers", "Carousel")
         grid_or_covers = mode in ("Grid", "Covers")
@@ -3885,6 +3881,10 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         )
         self.power_overlay.add_css_class("power-menu-root")
         if self.window_controls is not None:
+            if self.restore_controls_source is not None:
+                GLib.source_remove(self.restore_controls_source)
+                self.restore_controls_source = None
+            self.move_window_controls_to_overlay()
             self.window_controls.set_visible(True)
         self.set_main_content_blocked(True)
         self.power_menu.set_can_target(True)
@@ -4020,7 +4020,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         self.power_menu.set_visible_child_full("hidden", Gtk.StackTransitionType.NONE if self.power_menu.get_visible_child_name() == "pages" else Gtk.StackTransitionType.CROSSFADE)
         self.power_overlay.remove_css_class("power-menu-root")
         if self.window_controls is not None:
-            self.window_controls.set_visible(self.window_controls_always)
+            self.restore_controls_source = GLib.timeout_add(FADE_MS, self.restore_window_controls)
         self.set_main_content_blocked(False)
         prev = getattr(self, "_power_menu_prev_focus", None)
         self._power_menu_prev_focus = None
@@ -4540,6 +4540,51 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
     def titlebar_hidden(self):
         return self.hide_title_bar and not self.header_bar
 
+    def move_window_controls_to_overlay(self):
+        top_bar = getattr(self, "top_bar", None)
+        if self.moved_window_controls or top_bar is None:
+            return
+        ok, bounds = top_bar.compute_bounds(self.power_overlay) if top_bar.get_mapped() else (False, None)
+        if ok and bounds.origin.y >= 0:
+            self.window_controls_box.set_margin_top(round(bounds.origin.y))
+            self.window_controls_box.set_size_request(-1, round(bounds.size.height))
+        else:
+            self.window_controls_box.set_margin_top(10)
+            self.window_controls_box.set_size_request(-1, -1)
+        controls_list = []
+        stack = [top_bar]
+        while stack:
+            widget = stack.pop()
+            if isinstance(widget, Gtk.WindowControls):
+                controls_list.append(widget)
+                continue
+            child = widget.get_last_child()
+            while child is not None:
+                stack.append(child)
+                child = child.get_prev_sibling()
+        for controls in controls_list:
+            parent = controls.get_parent()
+            placeholder = Gtk.Box(hexpand=controls.get_hexpand(), valign=controls.get_valign())
+            placeholder.set_size_request(controls.get_width(), controls.get_height())
+            parent.insert_child_after(placeholder, controls)
+            parent.remove(controls)
+            self.moved_window_controls.append((controls, placeholder, controls.get_hexpand()))
+            controls.set_hexpand(True)
+            self.window_controls_box.append(controls)
+
+    def restore_window_controls(self):
+        self.restore_controls_source = None
+        self.window_controls.set_visible(self.window_controls_always)
+        for controls, placeholder, hexpand in self.moved_window_controls:
+            self.window_controls_box.remove(controls)
+            controls.set_hexpand(hexpand)
+            parent = placeholder.get_parent()
+            if parent is not None:
+                parent.insert_child_after(controls, placeholder)
+                parent.remove(placeholder)
+        self.moved_window_controls = []
+        return GLib.SOURCE_REMOVE
+
     def build_window_controls(self, side):
         controls = Gtk.WindowControls(side=side, decoration_layout=decoration_layout())
         controls.add_css_class("main-window-controls")
@@ -4954,10 +4999,10 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
                 scroll_box.set_halign(Gtk.Align.FILL)
                 scroll_box.set_propagate_natural_width(False)
             if self.interface_mode == "Covers":
-                self.flowbox.set_margin_top(40)
-                self.flowbox.set_margin_bottom(40)
-                self.flowbox.set_margin_start(40)
-                self.flowbox.set_margin_end(40)
+                self.update_covers_margin()
+            else:
+                self.flowbox.set_margin_top(30)
+                self.flowbox.set_margin_bottom(30)
 
             self.right_vbox.append(self.wrap_content_with_position(scroll_box, overview_panel))
         else:
@@ -5081,7 +5126,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         if badge.icon != icon:
             badge.icon = icon
             badge.set_child(new_icon_image(f"{icon}.svg"))
-        badge.get_child().set_pixel_size(round(badge.pixel_size * 2 / 3))
+            self.size_platform_badge(badge)
 
     def fade_play_badge(self, badge, visible):
         if getattr(badge, "shown", False) == visible:
@@ -5127,6 +5172,8 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         badge.pixel_size = round(24 * scale)
         if isinstance(badge, Gtk.Image):
             badge.set_pixel_size(badge.pixel_size)
+        else:
+            badge.get_child().set_pixel_size(round(badge.pixel_size * 2 / 3))
         badge.set_size_request(round(40 * scale), round(40 * scale))
         if self.interface_mode != "List":
             badge.set_margin_top(round(10 * scale))
@@ -5159,12 +5206,12 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         title_r, title_g, title_b = self.get_overview_title_rgb()
         border = "none"
         border_rgb = self.overview_text_rgb(self.overview_details_border_mode, self.overview_details_border_color)
-        if border_rgb:
+        if border_rgb and self.overview_details_border_opacity:
             r, g, b = border_rgb
             border = f"1px solid rgba({r}, {g}, {b}, {self.overview_details_border_opacity / 100})"
         title_shadow = "none"
         outline_rgb = self.overview_text_rgb(self.overview_title_outline_mode, self.overview_title_outline_color)
-        if outline_rgb:
+        if outline_rgb and self.overview_title_outline_opacity:
             r, g, b = outline_rgb
             outline = f"rgba({r}, {g}, {b}, {self.overview_title_outline_opacity / 100})"
             title_shadow = f"1px 0 {outline}, -1px 0 {outline}, 0 1px {outline}, 0 -1px {outline}"
@@ -5791,12 +5838,12 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         self.overview_color_mode = cfg.config.get('overview-color-mode', 'default').strip('"')
         self.overview_title_color_mode = cfg.config.get('overview-title-color-mode', 'default').strip('"')
         self.overview_title_color = cfg.config.get('overview-title-color', 'rgb(255,255,255)').strip('"')
-        self.overview_title_outline_mode = cfg.config.get('overview-title-outline-mode', 'none').strip('"')
+        self.overview_title_outline_mode = cfg.config.get('overview-title-outline-mode', 'default').strip('"')
         self.overview_title_outline_color = cfg.config.get('overview-title-outline-color', 'rgb(255,255,255)').strip('"')
-        self.overview_title_outline_opacity = int(cfg.config.get('overview-title-outline-opacity', 35))
-        self.overview_details_border_mode = cfg.config.get('overview-details-border-mode', 'none').strip('"')
+        self.overview_title_outline_opacity = int(cfg.config.get('overview-title-outline-opacity', 0))
+        self.overview_details_border_mode = cfg.config.get('overview-details-border-mode', 'default').strip('"')
         self.overview_details_border_color = cfg.config.get('overview-details-border-color', 'rgb(255,255,255)').strip('"')
-        self.overview_details_border_opacity = int(cfg.config.get('overview-details-border-opacity', 10))
+        self.overview_details_border_opacity = int(cfg.config.get('overview-details-border-opacity', 0))
         self.overview_background_mode = cfg.config.get('overview-background-mode', 'default').strip('"')
         self.widget_color_mode = cfg.config.get('widget-color-mode', 'default').strip('"')
         self.widget_color = cfg.config.get('widget-color', 'rgb(61,174,233)').strip('"')
@@ -5806,7 +5853,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         self.widget_opacity = int(cfg.config.get('widget-opacity', 100))
         self.widget_text_color_mode = cfg.config.get('widget-text-color-mode', 'default').strip('"')
         self.widget_text_color = cfg.config.get('widget-text-color', 'rgb(255,255,255)').strip('"')
-        self.overview_background_opacity = int(cfg.config.get('overview-background-opacity', 50))
+        self.overview_background_opacity = int(cfg.config.get('overview-background-opacity', 100))
         self.background_opacity = int(cfg.config.get('background-opacity', 30))
         self.theme_engine = cfg.config.get('theme-engine', 'adwaita').strip('"')
         self.accent_color = cfg.get_accent_color()
@@ -5824,7 +5871,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         self.categories_enabled = cfg.config.get('categories-enabled', 'False') == 'True'
         self.search_enabled = cfg.config.get('search-enabled', 'True') == 'True'
         self.kill_enabled = cfg.config.get('kill-enabled', 'True') == 'True'
-        self.clock_enabled = cfg.config.get('clock-enabled', 'False') == 'True'
+        self.clock_enabled = cfg.config.get('clock-enabled', 'True') == 'True'
         self.clock_format = cfg.config.get('clock-format', '')
         self.sort_enabled = cfg.config.get('sort-enabled', 'False') == 'True'
         self.header_bar = cfg.config.get('header-bar', 'False') == 'True'
@@ -5842,7 +5889,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         self.grid_max_children_enabled = cfg.config.get('grid-max-children-enabled', 'False') == 'True'
         self.grid_max_children_value = int(cfg.config.get('grid-max-children-per-line', 20))
         self.grid_max_children_per_line = self.grid_max_children_value if self.grid_max_children_enabled else 20
-        self.overview_enabled = cfg.config.get('overview-enabled', 'False') == 'True'
+        self.overview_enabled = cfg.config.get('overview-enabled', 'True') == 'True'
         self.sort = cfg.config.get('sort', '')
         self.category = cfg.config.get('category', '')
         self.steam_user = cfg.config.get('steam-user', 'all')
@@ -5922,8 +5969,11 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         if self.interface_mode != "Covers":
             return
 
+        self.update_covers_margin()
         self.cover_textures.textures.clear()
         for child in self.flowbox:
+            self.size_platform_badge(child.platform_badge)
+            self.size_platform_badge(child.play_badge)
             self.lazy_images.unload(child)
         self.lazy_images.schedule()
 
@@ -6105,6 +6155,14 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             surface = self.get_cover_paintable(game, zoom_width, zoom_height)
             flowbox_child.cover.set_paintable(surface)
             self.lazy_images.schedule()
+
+    def update_covers_margin(self):
+        margin = max(50, 40 + math.ceil(self.cover_dimensions(self.cover_size)[1] * 0.025))
+        for widget, value in ((self.scroll_box, 0), (self.flowbox, margin)):
+            widget.set_margin_top(value)
+            widget.set_margin_bottom(value)
+            widget.set_margin_start(value)
+            widget.set_margin_end(value)
 
     def cover_dimensions(self, zoom_pct):
         zoom_width = int(230 * (zoom_pct / 100.0))
@@ -6373,16 +6431,17 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
 
     def update_page_back(self, widget):
         has_cancel = False
-        buttons = 0
+        buttons = []
         stack = [widget]
         while stack:
             item = stack.pop()
             if isinstance(item, Gtk.Button):
-                buttons += 1
+                buttons.append(item)
                 has_cancel = has_cancel or item.has_css_class("page-cancel")
             if not isinstance(item, Gtk.TreeView):
                 stack.extend(widget_children(item))
-        self.page_back.set_visible(getattr(widget, "closable", True) and not has_cancel and buttons != 1)
+        confirm_only = len(buttons) == 1 and buttons[0].has_css_class("suggested-action")
+        self.page_back.set_visible(getattr(widget, "closable", True) and not has_cancel and not confirm_only)
 
     def reveal_page(self, widget):
         animate_clip_resize(self.page_stack_clip)
@@ -9912,8 +9971,13 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         disable_mangohud_gamemode_if_missing(self)
 
         if not self.steam_shortcut_users:
-            self.checkbox_shortcut_steam.set_sensitive(False)
-            self.checkbox_shortcut_steam.set_tooltip_text(_("No Steam users found"))
+            if IS_FLATPAK and steam_folder is None:
+                guard_unavailable_checkbox(self.checkbox_shortcut_steam, lambda: False,
+                                    _("Steam not found"),
+                                    _("To add Steam shortcuts, Faugus needs access to Steam.") + "\n" + _("Run the commands below in a terminal, then restart Faugus."),
+                                    steam_setup_commands)
+            else:
+                guard_unavailable_checkbox(self.checkbox_shortcut_steam, lambda: False, _("No Steam users found"))
             self.combobox_steam_shortcut_user.set_sensitive(False)
             self.combobox_steam_shortcut_user.set_tooltip_text(_("No Steam users found"))
 
