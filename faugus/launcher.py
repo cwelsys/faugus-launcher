@@ -1,11 +1,13 @@
 #!/usr/bin/python3
 
 import colorsys
+import platform
 import filecmp
 import shutil
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 import warnings
 import weakref
@@ -24,7 +26,7 @@ from faugus.config_manager import *
 from faugus.utils import *
 from faugus.steam_setup import *
 from faugus.ea_fix import *
-from faugus.migration import fix_legacy_shortcut_icons
+from faugus.core import github_api_headers, update_games_json, version_key
 from faugus.main_screen_nav import adjust_widget_value, carousel_move_coalesced, focus_bottom_bar_by_column, focus_flowbox_child, focus_top_bar, navigate_focus
 from faugus.tray_only import spawn as tray_only_spawn
 
@@ -55,8 +57,6 @@ LAUNCHER_EXE_PATHS = {
 os.makedirs(FAUGUS_LAUNCHER_SHARE_DIR, exist_ok=True)
 os.makedirs(FAUGUS_LAUNCHER_DIR, exist_ok=True)
 os.makedirs(FAUGUS_LAUNCHER_STATE_DIR, exist_ok=True)
-if fix_legacy_shortcut_icons():
-    os.execv(sys.executable, [sys.executable, '-m', 'faugus.launcher'] + sys.argv[1:])
 
 _ = setup_gettext('faugus-launcher')
 
@@ -200,6 +200,7 @@ class FaugusApp(Gtk.Application):
 
                 self.window.add_tick_callback(open_edit_mode)
             show_whats_new()
+            check_appimage_update(self.window)
             return
 
         self.window.present()
@@ -658,9 +659,15 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
 
         content_group = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         content_group.set_hexpand(True)
-        if overview_panel is not None:
-            content_group.append(overview_panel)
         content_group.append(content_widget)
+        if overview_panel is not None:
+            below = self.overview_position == "Below"
+            overview_panel.set_margin_top(12 if below else 24)
+            overview_panel.set_margin_bottom(24 if below else 12)
+            if below:
+                content_group.append(overview_panel)
+            else:
+                content_group.prepend(overview_panel)
 
         position_wrapper = Gtk.CenterBox(orientation=Gtk.Orientation.VERTICAL)
         position_wrapper.set_hexpand(True)
@@ -714,13 +721,20 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         return self.get_named_rgb("theme_selected_bg_color")
 
     def get_overview_rgb(self):
-        mode = self.overview_color_mode
+        return self.overview_text_rgb(self.overview_color_mode, self.overview_color)
+
+    def get_overview_title_rgb(self):
+        return self.overview_text_rgb(self.overview_title_color_mode, self.overview_title_color)
+
+    def overview_text_rgb(self, mode, color):
+        if mode == 'none':
+            return None
 
         if mode == 'default':
             return self.get_named_rgb("theme_text_color", fallback=(255, 255, 255))
 
         if mode == 'custom':
-            return self.parse_rgb(self.overview_color)
+            return self.parse_rgb(color)
 
         if mode == 'background':
             return self.window_background_rgb()
@@ -748,12 +762,18 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         if mode == 'accent':
             return self.get_accent_rgb()
 
+        if mode == 'background':
+            return self.window_background_rgb()
+
         if mode == 'dominant_color' and game:
             return self.selected_dominant_rgb()
 
-        if game:
-            return self.banner_fade_rgb(game)
-        return None
+        widget_rgb = self.widget_mode_rgb(self.widget_color_mode, self.widget_color)
+        if widget_rgb:
+            return widget_rgb
+        bg = self.get_named_rgb("theme_bg_color")
+        fg = self.get_named_rgb("theme_fg_color", fallback=(255, 255, 255))
+        return tuple(int(b * 0.9 + f * 0.1) for b, f in zip(bg, fg))
 
     def dominant_rgb(self, color_source):
         h, l, s = colorsys.rgb_to_hls(*(c / 255 for c in get_dominant_color(color_source)))
@@ -1810,7 +1830,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
 
         self.button_sort.connect("clicked", on_sort_button_clicked)
 
-        adjustment = Gtk.Adjustment(value=self.cover_size, lower=50, upper=100, step_increment=10, page_increment=10, page_size=0)
+        adjustment = Gtk.Adjustment(value=self.cover_size, lower=50, upper=150, step_increment=10, page_increment=10, page_size=0)
         self.scale_zoom = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=adjustment)
         self.scale_zoom.set_hexpand(True)
         self.scale_zoom.set_draw_value(True)
@@ -1877,7 +1897,6 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
                 if self.edit_mode_visible():
                     return None
                 fb_child = source.get_widget()
-                self._drag_source_id = fb_child.game.gameid
                 self._drag_grab = (x, y)
                 self.flowbox.select_child(fb_child)
                 return Gdk.ContentProvider.new_for_value(fb_child.game.gameid)
@@ -1888,7 +1907,6 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
                 self.begin_flowbox_reorder(fb_child)
 
             def on_drag_end(source, drag, delete_data):
-                self._drag_source_id = None
                 self.finish_flowbox_reorder()
 
             drag_source = Gtk.DragSource()
@@ -2213,7 +2231,6 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             g = getattr(slot["box"], "game", None)
             if not g:
                 return None
-            self._drag_source_id = g.gameid
             self._drag_grab = (x, y)
             return Gdk.ContentProvider.new_for_value(g.gameid)
 
@@ -2222,7 +2239,6 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             self.begin_carousel_reorder(slot)
 
         def on_drag_end(source, drag, delete_data):
-            self._drag_source_id = None
             self.finish_carousel_reorder()
 
         drag_source = Gtk.DragSource()
@@ -3176,6 +3192,14 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         ("background_mode", "background-mode"),
         ("background_color", "background-color"),
         ("background_opacity", "background-opacity"),
+        ("overview_title_color_mode", "overview-title-color-mode"),
+        ("overview_title_color", "overview-title-color"),
+        ("overview_title_outline_mode", "overview-title-outline-mode"),
+        ("overview_title_outline_color", "overview-title-outline-color"),
+        ("overview_title_outline_opacity", "overview-title-outline-opacity"),
+        ("overview_details_border_mode", "overview-details-border-mode"),
+        ("overview_details_border_color", "overview-details-border-color"),
+        ("overview_details_border_opacity", "overview-details-border-opacity"),
         ("overview_color_mode", "overview-color-mode"),
         ("overview_color", "overview-color"),
         ("overview_background_mode", "overview-background-mode"),
@@ -3204,6 +3228,8 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         ("grid_max_children_enabled", "grid-max-children-enabled"),
         ("grid_max_children_value", "grid-max-children-per-line"),
         ("cover_size", "cover-size"),
+        ("overview_size", "overview-size"),
+        ("overview_position", "overview-position"),
     )
 
     EDIT_ITEMS = {
@@ -3211,6 +3237,9 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         "widget": ("widget_color_mode", "widget_color", "widget_opacity"),
         "widget_text": ("widget_text_color_mode", "widget_text_color", None),
         "background": ("background_mode", "background_color", "background_opacity"),
+        "overview_title": ("overview_title_color_mode", "overview_title_color", None),
+        "overview_title_outline": ("overview_title_outline_mode", "overview_title_outline_color", "overview_title_outline_opacity"),
+        "overview_details_border": ("overview_details_border_mode", "overview_details_border_color", "overview_details_border_opacity"),
         "overview_text": ("overview_color_mode", "overview_color", None),
         "overview_background": ("overview_background_mode", "overview_background_color", "overview_background_opacity"),
     }
@@ -3223,6 +3252,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             ("custom", _("Custom")),
         )
         text_modes = modes[:3] + (("background", _("Background color")),) + modes[3:]
+        outline_modes = (("none", _("None")),) + text_modes
         self.edit_items = {}
         self.edit_sections = {}
         self._edit_syncing = False
@@ -3240,9 +3270,30 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             ("accent", _("Accent Color"), (("accent", None, (("system", _("Default")), modes[3])),)),
             ("background", _("Background"), (("background", None, modes),)),
             ("widgets", _("Widgets"), (("widget_text", _("Text/Icon"), text_modes), ("widget", _("Background"), modes))),
-            ("overview", _("Overview"), (("overview_text", _("Text"), text_modes), ("overview_background", _("Background"), modes))),
+            ("overview", _("Overview"), (
+                ("overview_title", _("Title"), text_modes),
+                ("overview_title_outline", _("Title outline"), outline_modes),
+                ("overview_text", _("Details text"), text_modes),
+                ("overview_background", _("Details background"), text_modes),
+                ("overview_details_border", _("Details border"), outline_modes),
+            )),
         ):
             rows = [self.build_edit_row(key, label, item_modes) for key, label, item_modes in items]
+            if section_key == "overview":
+                self.edit_overview_size = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 50, 150, 10)
+                self.edit_overview_size.set_digits(0)
+                self.edit_overview_size.set_draw_value(True)
+                self.edit_overview_size.set_value_pos(Gtk.PositionType.RIGHT)
+                self.edit_overview_size.add_css_class("edit-mode-opacity")
+                self.edit_overview_size.connect("value-changed", self.on_edit_overview_size_changed)
+                self.edit_overview_position = IdComboBox()
+                self.edit_overview_position.append("Above", _("Above"))
+                self.edit_overview_position.append("Below", _("Below"))
+                self.edit_overview_position.connect("changed", self.on_edit_overview_position_changed)
+                rows[:0] = [
+                    self.labeled_edit_row(_("Position"), self.edit_overview_position),
+                    self.labeled_edit_row(_("Size"), self.edit_overview_size),
+                ]
             self.add_edit_section(sections, section_key, section_label, rows)
 
         self.edit_position = IdComboBox()
@@ -3270,7 +3321,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         self.edit_max_children.connect("value-changed", self.on_edit_layout_changed)
         self.edit_position_row = self.labeled_edit_row(_("Position"), self.edit_position)
         self.edit_orientation_row = self.labeled_edit_row(_("Orientation"), self.edit_orientation)
-        self.edit_zoom_row = self.labeled_edit_row(_("Zoom"), self.scale_zoom)
+        self.edit_zoom_row = self.labeled_edit_row(_("Size"), self.scale_zoom)
         self.edit_carousel_style_row = self.labeled_edit_row(_("Style"), self.edit_carousel_style)
         self.edit_max_children_row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         self.edit_max_children_row.append(self.edit_max_children_check)
@@ -3392,6 +3443,22 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         self.apply_interface_options(carousel_style=combobox.get_active_id())
         self.after_edit_interface_change()
 
+    def on_edit_overview_size_changed(self, scale):
+        value = scale.get_value()
+        snapped = round(value / 10) * 10
+        if value != snapped:
+            scale.set_value(snapped)
+            return
+        if self._edit_syncing:
+            return
+        self.apply_interface_options(overview_size=int(snapped))
+
+    def on_edit_overview_position_changed(self, combobox):
+        if self._edit_syncing or combobox.get_active_id() is None:
+            return
+        self.apply_interface_options(overview_position=combobox.get_active_id())
+        self.after_edit_interface_change()
+
     def on_edit_display_toggled(self, check, attr):
         if self._edit_syncing:
             return
@@ -3479,6 +3546,12 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
     def edit_item_rgb(self, key):
         if key == "accent":
             return self.get_accent_rgb()
+        if key == "overview_title":
+            return self.get_overview_title_rgb()
+        if key == "overview_title_outline":
+            return self.overview_text_rgb(self.overview_title_outline_mode, self.overview_title_outline_color)
+        if key == "overview_details_border":
+            return self.overview_text_rgb(self.overview_details_border_mode, self.overview_details_border_color)
         if key == "overview_text":
             return self.get_overview_rgb()
         if key == "overview_background":
@@ -3513,6 +3586,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             self.apply_accent_live()
         elif key in ("widget", "widget_text"):
             self.update_widget_color_css()
+            self.apply_overview_panel_width()
         elif key == "background":
             self.apply_background_update_now()
         else:
@@ -3567,7 +3641,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
                 self.load_css_if_changed(item["swatch_provider"], f".edit-mode-swatch {{ background: rgb({r}, {g}, {b}); }}")
             if item["scale"] is not None:
                 item["scale"].set_value(getattr(self, opacity_attr))
-                item["scale"].set_sensitive(mode != "default" or key.startswith("overview") or key == "widget")
+                item["scale"].set_sensitive(mode != "none" and (mode != "default" or key.startswith("overview") or key == "widget"))
         mode = self.interface_mode
         covers_or_carousel = mode in ("Covers", "Carousel")
         grid_or_covers = mode in ("Grid", "Covers")
@@ -3604,6 +3678,8 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         self.edit_max_children_check.set_active(self.grid_max_children_enabled)
         self.edit_max_children.set_value(self.grid_max_children_value)
         self.edit_max_children.set_sensitive(self.grid_max_children_enabled)
+        self.edit_overview_size.set_value(self.overview_size)
+        self.edit_overview_position.set_active_id(self.overview_position)
         for attr, check in self.edit_display_checks.items():
             check.set_active(getattr(self, attr))
         self._edit_syncing = False
@@ -3677,7 +3753,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         interface_values = {}
         for attr, key in self.INTERFACE_KEYS:
             value = defaults[key]
-            if attr in ("grid_max_children_value", "cover_size"):
+            if attr in ("grid_max_children_value", "cover_size", "overview_size"):
                 value = int(value)
             elif value in ("True", "False"):
                 value = value == "True"
@@ -4357,62 +4433,59 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
 
     def build_overview_panel(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        box.set_margin_top(20)
-        box.set_margin_bottom(10)
-        box.set_margin_start(30)
-        box.set_margin_end(30)
+        box.set_margin_start(40)
+        box.set_margin_end(40)
         box.set_halign(Gtk.Align.CENTER)
 
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        card.add_css_class("overview-panel")
-
-        deco_entry = GObject.new(Gtk.Box, css_name="entry")
-        deco_entry.set_can_target(False)
-        deco_entry.set_focusable(False)
-        deco_entry.add_css_class("overview-entry")
-        deco_entry.add_css_class("list-row-entry")
-        self._overview_entry_provider = Gtk.CssProvider()
-        deco_entry.get_style_context().add_provider(self._overview_entry_provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 2)
-
-        card_overlay = Gtk.Overlay()
-        card_overlay.set_halign(Gtk.Align.CENTER)
-        card_overlay.set_child(deco_entry)
-        card_overlay.add_overlay(card)
-        card_overlay.set_measure_overlay(card, True)
-        box.append(card_overlay)
+        title_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        self.overview_title_row = title_row
+        accent_bar = Gtk.Box()
+        accent_bar.add_css_class("overview-accent-bar")
+        title_row.append(accent_bar)
 
         self.label_overview_title = Gtk.Label()
         self.label_overview_title.add_css_class("overview-panel-title")
-        self.label_overview_title.set_halign(Gtk.Align.CENTER)
+        self.label_overview_title.set_halign(Gtk.Align.START)
+        self.label_overview_title.set_xalign(0)
+        self.label_overview_title.set_hexpand(True)
         self.label_overview_title.set_ellipsize(Pango.EllipsizeMode.END)
-        card.append(self.label_overview_title)
+        title_row.append(self.label_overview_title)
+        box.append(title_row)
 
-        stats_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        stats_row.set_halign(Gtk.Align.CENTER)
+        tiles_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.overview_tiles_row = tiles_row
+        tiles_row.set_halign(Gtk.Align.START)
+        tiles_row.add_css_class("overview-tiles")
 
-        self.label_overview_categories = Gtk.Label()
-        self.label_overview_categories.add_css_class("overview-panel-stat")
-        stats_row.append(self.label_overview_categories)
+        def make_tile():
+            tile = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            tile.add_css_class("overview-tile")
+            caption = Gtk.Label()
+            caption.add_css_class("overview-tile-caption")
+            caption.set_xalign(0)
+            tile.append(caption)
+            tiles_row.append(tile)
+            return tile, caption
 
-        self.label_overview_sep1 = Gtk.Label(label="·")
-        self.label_overview_sep1.add_css_class("overview-panel-stat")
-        self.label_overview_sep1.add_css_class("overview-panel-dot")
-        stats_row.append(self.label_overview_sep1)
-
+        self.overview_playtime_tile, caption = make_tile()
+        caption.set_text(_("Playtime").upper())
         self.label_overview_playtime = Gtk.Label()
-        self.label_overview_playtime.add_css_class("overview-panel-stat")
-        stats_row.append(self.label_overview_playtime)
+        self.label_overview_playtime.add_css_class("overview-tile-value")
+        self.label_overview_playtime.set_xalign(0)
+        self.overview_playtime_tile.append(self.label_overview_playtime)
 
-        self.label_overview_sep2 = Gtk.Label(label="·")
-        self.label_overview_sep2.add_css_class("overview-panel-stat")
-        self.label_overview_sep2.add_css_class("overview-panel-dot")
-        stats_row.append(self.label_overview_sep2)
-
+        self.overview_last_played_tile, self.label_overview_last_played_caption = make_tile()
         self.label_overview_last_played = Gtk.Label()
-        self.label_overview_last_played.add_css_class("overview-panel-stat")
-        stats_row.append(self.label_overview_last_played)
+        self.label_overview_last_played.add_css_class("overview-tile-value")
+        self.label_overview_last_played.set_xalign(0)
+        self.overview_last_played_tile.append(self.label_overview_last_played)
 
-        card.append(stats_row)
+        self.overview_categories_tile, self.label_overview_categories_caption = make_tile()
+        self.overview_categories_chips = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.overview_categories_chips.set_margin_top(4)
+        self.overview_categories_tile.append(self.overview_categories_chips)
+
+        box.append(tiles_row)
 
         self.overview_panel = box
         self.connect_overview_panel_resize()
@@ -4907,8 +4980,12 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             self.rebuild_carousel()
 
         if self.interface_mode != "List" and changed & {"grid_position", "grid_orientation",
-                                                        "grid_max_children_per_line", "overview_enabled"}:
+                                                        "grid_max_children_per_line", "overview_enabled",
+                                                        "overview_position"}:
             self.arrange_main_content()
+
+        if "overview_size" in changed:
+            self.apply_overview_panel_width()
 
         if "labels_enabled" in changed:
             self.apply_labels_visibility()
@@ -5079,31 +5156,76 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
 
         overview_r, overview_g, overview_b = self.get_overview_rgb()
         overview_rgb = f"rgb({overview_r}, {overview_g}, {overview_b})"
-        entry_css = ""
-        background_rgb = self.get_overview_background_rgb()
-        if background_rgb:
-            r, g, b = background_rgb
-            entry_css = f".overview-entry {{ background: rgba({r}, {g}, {b}, {self.overview_background_opacity / 100}); }}"
-        self.load_css_if_changed(self._overview_entry_provider, entry_css)
+        title_r, title_g, title_b = self.get_overview_title_rgb()
+        border = "none"
+        border_rgb = self.overview_text_rgb(self.overview_details_border_mode, self.overview_details_border_color)
+        if border_rgb:
+            r, g, b = border_rgb
+            border = f"1px solid rgba({r}, {g}, {b}, {self.overview_details_border_opacity / 100})"
+        title_shadow = "none"
+        outline_rgb = self.overview_text_rgb(self.overview_title_outline_mode, self.overview_title_outline_color)
+        if outline_rgb:
+            r, g, b = outline_rgb
+            outline = f"rgba({r}, {g}, {b}, {self.overview_title_outline_opacity / 100})"
+            title_shadow = f"1px 0 {outline}, -1px 0 {outline}, 0 1px {outline}, 0 -1px {outline}"
+        chip_bg = f"rgba({overview_r}, {overview_g}, {overview_b}, 0.12)"
+        r, g, b = self.get_overview_background_rgb()
+        tile_bg = f"rgba({r}, {g}, {b}, {self.overview_background_opacity / 100})"
+        size = self.overview_size / 100
+
+        def px(value):
+            return max(1, round(value * size))
+
+        self.overview_title_row.set_spacing(px(16))
+        self.overview_tiles_row.set_spacing(px(10))
+        self.overview_categories_chips.set_spacing(px(6))
+        self.overview_categories_chips.set_margin_top(px(4))
+
         add_css_once("overview_panel", f"""
-            .overview-panel {{
-                padding: 14px 32px 16px 32px;
+            .overview-accent-bar {{
+                min-width: {px(6)}px;
+                margin: {px(10)}px 0;
+                border-radius: {px(3)}px;
+                background: {tile_bg};
+                border: {border};
             }}
             .overview-panel-title {{
-                font-size: 56px;
+                font-size: {px(52)}px;
                 font-weight: 800;
+                letter-spacing: -1px;
+                color: rgb({title_r}, {title_g}, {title_b});
+                text-shadow: {title_shadow};
+            }}
+            .overview-tiles {{
+                margin-top: {px(10)}px;
+                margin-left: {px(22)}px;
+            }}
+            .overview-tile {{
+                padding: {px(10)}px {px(18)}px {px(12)}px {px(18)}px;
+                border-radius: {px(14)}px;
+                background: {tile_bg};
+                border: {border};
+            }}
+            .overview-tile-caption {{
+                font-size: {px(11)}px;
+                font-weight: 700;
+                letter-spacing: {px(2)}px;
+                color: rgba({overview_r}, {overview_g}, {overview_b}, 0.65);
+            }}
+            .overview-tile-value {{
+                font-size: {px(20)}px;
+                font-weight: 700;
                 color: {overview_rgb};
             }}
-            .overview-panel-stat {{
-                margin-top: 4px;
-                font-size: 22px;
+            .overview-chip {{
+                padding: {px(2)}px {px(10)}px;
+                border-radius: 999px;
+                font-size: {px(14)}px;
                 font-weight: 600;
                 color: {overview_rgb};
+                background: {chip_bg};
             }}
-            .overview-panel-dot {{
-                font-weight: 900;
-            }}
-        """)
+        """, Gtk.STYLE_PROVIDER_PRIORITY_USER + 2)
 
     def update_overview_panel(self):
         panel = getattr(self, 'overview_panel', None)
@@ -5131,41 +5253,41 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         else:
             formatted_playtime = self.format_playtime_display(game.playtime)
         playtime_visible = bool(formatted_playtime)
-        self.label_overview_playtime.set_text(
-            _("Playtime: {}").format(formatted_playtime) if formatted_playtime else ""
-        )
-        self.label_overview_playtime.set_visible(playtime_visible)
+        self.label_overview_playtime.set_text(formatted_playtime or "")
+        self.overview_playtime_tile.set_visible(playtime_visible)
 
         categories = game.category if isinstance(game.category, list) else ([game.category] if game.category else [])
-        categories_visible = bool(categories)
-        self.label_overview_categories.set_text(", ".join(sorted(categories, key=str.lower)) if categories else "")
-        self.label_overview_categories.set_visible(categories_visible)
+        for chip in widget_children(self.overview_categories_chips):
+            self.overview_categories_chips.remove(chip)
+        for category in sorted(categories, key=str.lower):
+            chip = Gtk.Label(label=category)
+            chip.add_css_class("overview-chip")
+            self.overview_categories_chips.append(chip)
+        self.label_overview_categories_caption.set_text((_("Category") if len(categories) == 1 else _("Categories")).upper())
+        self.overview_categories_tile.set_visible(bool(categories))
 
         if is_running:
             playing_for_text = self.format_playing_for(session_start)
-            last_played_visible = bool(playing_for_text)
-            self.label_overview_last_played.set_text(
-                _("Playing for: {}").format(playing_for_text) if playing_for_text else ""
-            )
+            self.label_overview_last_played_caption.set_text(_("Playing for").upper())
+            self.label_overview_last_played.set_text(playing_for_text or "")
             self.label_overview_last_played.set_tooltip_text(None)
+            self.overview_last_played_tile.set_visible(bool(playing_for_text))
         else:
             last_played_text = self.format_last_played(game.last_played)
-            never_played = not formatted_playtime and not last_played_text
-            last_played_visible = bool(last_played_text) or never_played
-            self.label_overview_last_played.set_text(
-                _("Last played: {}").format(last_played_text) if last_played_text
-                else (_("Never played") if never_played else "")
-            )
+            seconds = self.elapsed_seconds_since(game.last_played)
+            if seconds is not None and seconds >= 604800:
+                played = datetime.fromisoformat(game.last_played)
+                date = GLib.DateTime.new_from_unix_local(int(played.timestamp()))
+                last_played_text = date.format(_("%B %-d") if played.year == datetime.now().year else _("%B %-d, %Y"))
+            self.label_overview_last_played_caption.set_text(_("Last played").upper())
+            self.label_overview_last_played.set_text(last_played_text or _("Never played"))
             if game.last_played:
                 self.label_overview_last_played.set_tooltip_text(
                     datetime.fromisoformat(game.last_played).strftime("%Y-%m-%d %H:%M")
                 )
             else:
                 self.label_overview_last_played.set_tooltip_text(None)
-        self.label_overview_last_played.set_visible(last_played_visible)
-
-        self.label_overview_sep1.set_visible(playtime_visible and categories_visible)
-        self.label_overview_sep2.set_visible((playtime_visible or categories_visible) and last_played_visible)
+            self.overview_last_played_tile.set_visible(bool(last_played_text) or not formatted_playtime)
 
     def on_context_menu_play(self, action, param):
         self.context_menu.popdown()
@@ -5667,6 +5789,14 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         self.interface_mode = cfg.config.get('interface-mode', '').strip('"')
         self.background_mode = cfg.config.get('background-mode', 'default').strip('"')
         self.overview_color_mode = cfg.config.get('overview-color-mode', 'default').strip('"')
+        self.overview_title_color_mode = cfg.config.get('overview-title-color-mode', 'default').strip('"')
+        self.overview_title_color = cfg.config.get('overview-title-color', 'rgb(255,255,255)').strip('"')
+        self.overview_title_outline_mode = cfg.config.get('overview-title-outline-mode', 'none').strip('"')
+        self.overview_title_outline_color = cfg.config.get('overview-title-outline-color', 'rgb(255,255,255)').strip('"')
+        self.overview_title_outline_opacity = int(cfg.config.get('overview-title-outline-opacity', 35))
+        self.overview_details_border_mode = cfg.config.get('overview-details-border-mode', 'none').strip('"')
+        self.overview_details_border_color = cfg.config.get('overview-details-border-color', 'rgb(255,255,255)').strip('"')
+        self.overview_details_border_opacity = int(cfg.config.get('overview-details-border-opacity', 10))
         self.overview_background_mode = cfg.config.get('overview-background-mode', 'default').strip('"')
         self.widget_color_mode = cfg.config.get('widget-color-mode', 'default').strip('"')
         self.widget_color = cfg.config.get('widget-color', 'rgb(61,174,233)').strip('"')
@@ -5703,6 +5833,8 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         self.window_width = int(cfg.config.get('width', 1280))
         self.window_height = int(cfg.config.get('height', 720))
         self.cover_size = int(cfg.config.get('cover-size', 100))
+        self.overview_size = int(cfg.config.get('overview-size', 100))
+        self.overview_position = cfg.config.get('overview-position', 'Above').strip('"')
         self.grid_position = cfg.config.get('grid-position', 'Middle').strip('"')
         self.grid_orientation = cfg.config.get('grid-orientation', 'Vertical').strip('"')
         self.carousel_style = cfg.config.get('carousel-style', 'Fan')
@@ -6345,7 +6477,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
 
     def on_settings_dialog_response(self, response_id, settings_dialog):
         if faugus_backup:
-            fix_legacy_shortcut_icons()
+            update_games_json()
             cfg = ConfigManager()
             if self.apply_tray_settings(
                 cfg.config.get('system-tray', 'False') == 'True',
@@ -7715,6 +7847,7 @@ class Settings(Gtk.Box):
         ("wow64", "checkbox_wow64", False),
         ("minimized-startup-enabled", "checkbox_minimized_startup", False),
         ("whats-new-enabled", "checkbox_whats_new", True),
+        ("appimage-update-check", "checkbox_appimage_update", True),
     )
 
     def __init__(self, parent):
@@ -7931,6 +8064,11 @@ class Settings(Gtk.Box):
         self.checkbox_whats_new.set_tooltip_text(_("Displays the release notes when the application starts"))
         self.checkbox_whats_new.set_active(True)
 
+        self.checkbox_appimage_update = Gtk.CheckButton(label=_("AppImage update"))
+        self.checkbox_appimage_update.set_tooltip_text(_("Checks for a new version of the AppImage when the application starts"))
+        self.checkbox_appimage_update.set_active(True)
+        self.checkbox_appimage_update.set_visible(bool(APPIMAGE_PATH))
+
         self.checkbox_auto_create_shortcuts = Gtk.CheckButton(label=_("Auto-create shortcuts"))
         self.checkbox_auto_create_shortcuts.set_tooltip_text(
             _("Automatically creates shortcuts when installing something through the file manager")
@@ -8052,7 +8190,7 @@ class Settings(Gtk.Box):
                     self.checkbox_splash_window, self.checkbox_automatic_updates, self.checkbox_auto_close_on_launch,
                     self.checkbox_gamepad_navigation, self.checkbox_autostart, self.checkbox_system_tray,
                     self.checkbox_minimized_startup, self.checkbox_mono_icon, self.checkbox_auto_create_shortcuts,
-                    self.checkbox_whats_new,
+                    self.checkbox_whats_new, self.checkbox_appimage_update,
                 ), spacing=4),
             ),
         )
@@ -8950,6 +9088,160 @@ def show_whats_new():
     tray_only_spawn(["faugus.launcher", "--whats-new"])
 
 
+def find_appimage_update():
+    import requests
+    url = "https://api.github.com/repos/Faugus/faugus-launcher/releases/latest"
+    try:
+        response = requests.get(url, headers=github_api_headers(url), timeout=10)
+        response.raise_for_status()
+        release = response.json()
+    except Exception as e:
+        print(e)
+        return None
+    tag = release.get("tag_name") or ""
+    if not tag or version_key(tag) <= version_key(VERSION):
+        return None
+    suffix = f"-{platform.machine()}.AppImage"
+    for asset in release.get("assets", []):
+        name = asset.get("name", "")
+        if name.endswith(suffix) and "-light-" not in name:
+            return tag, asset.get("browser_download_url")
+    return None
+
+
+def check_appimage_update(window):
+    if not APPIMAGE_PATH:
+        return
+    cfg = ConfigManager()
+    if cfg.config.get("appimage-update-check") != "True":
+        return
+
+    def run():
+        update = find_appimage_update()
+        if update:
+            GLib.idle_add(ask_appimage_update, window, *update)
+
+    run_in_background(run)
+
+
+def ask_appimage_update(window, tag, url):
+    def on_response(confirmed):
+        if confirmed:
+            install_appimage_update(window, tag, url)
+
+    show_message_dialog(
+        _("Faugus {0} is available.").format(tag),
+        _("Do you want to install it?"),
+        parent=window,
+        confirm_label=_("Install"),
+        cancel_label=_("Later"),
+        callback=on_response,
+        title=_("Update"),
+    )
+    return False
+
+
+def install_appimage_update(window, tag, url):
+    dialog = Gtk.Dialog(title=_("Update"), transient_for=as_window(window))
+    apply_titlebar_preference(dialog)
+    hide_dialog_action_area(dialog)
+    dialog.set_modal(True)
+    dialog.set_resizable(False)
+    dialog.set_deletable(False)
+    cancelled = threading.Event()
+
+    def cancel(*args):
+        cancelled.set()
+        button_cancel.set_sensitive(False)
+        return True
+
+    dialog.connect("close-request", cancel)
+
+    content_area = dialog.get_content_area()
+    content_area.set_halign(Gtk.Align.CENTER)
+    content_area.set_valign(Gtk.Align.CENTER)
+    content_area.set_vexpand(True)
+    content_area.set_hexpand(True)
+
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    box.set_margin_start(30)
+    box.set_margin_end(30)
+    box.set_margin_top(20)
+    box.set_margin_bottom(20)
+    label = Gtk.Label(label=_("Downloading Faugus {0}...").format(tag))
+    bar = Gtk.ProgressBar()
+    bar.set_size_request(300, -1)
+    label_detail = Gtk.Label()
+    label_detail.add_css_class("dim-label")
+    button_cancel = Gtk.Button(label=_("Cancel"))
+    button_cancel.add_css_class("page-cancel")
+    button_cancel.set_margin_top(10)
+    button_cancel.connect("clicked", cancel)
+    box.append(label)
+    box.append(bar)
+    box.append(label_detail)
+    box.append(button_cancel)
+    content_area.append(box)
+    present_dialog(dialog)
+
+    def show_progress(done, total, speed):
+        if total:
+            bar.set_fraction(done / total)
+            detail = f"{GLib.format_size(done)} / {GLib.format_size(total)}"
+        else:
+            bar.pulse()
+            detail = GLib.format_size(done)
+        label_detail.set_text(f"{detail} ({GLib.format_size(int(speed))}/s)")
+        return False
+
+    def finish(error):
+        destroy_and_release(dialog)
+        if cancelled.is_set():
+            return False
+        if error:
+            show_message_dialog(_("Failed to install the update."), error, parent=window)
+        else:
+            restart_appimage()
+        return False
+
+    def run():
+        import requests
+        temp = APPIMAGE_PATH + ".part"
+        error = None
+        try:
+            with requests.get(url, stream=True, timeout=30) as response:
+                response.raise_for_status()
+                total = int(response.headers.get("Content-Length", 0))
+                done = 0
+                last_done = 0
+                last_time = time.monotonic()
+                with open(temp, "wb") as f:
+                    for chunk in response.iter_content(chunk_size=65536):
+                        if cancelled.is_set():
+                            raise InterruptedError
+                        f.write(chunk)
+                        done += len(chunk)
+                        now = time.monotonic()
+                        if now - last_time >= 0.5 or done == total:
+                            speed = (done - last_done) / max(now - last_time, 0.001)
+                            last_done, last_time = done, now
+                            GLib.idle_add(show_progress, done, total, speed)
+            os.chmod(temp, 0o755)
+            os.replace(temp, APPIMAGE_PATH)
+        except Exception as e:
+            error = str(e)
+            if os.path.exists(temp):
+                os.remove(temp)
+        GLib.idle_add(finish, error)
+
+    run_in_background(run)
+
+
+def restart_appimage():
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    os.execve(APPIMAGE_PATH, [APPIMAGE_PATH], env)
+
+
 def run_dialog_process(dialog_class):
     responses = []
 
@@ -8976,6 +9268,8 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         self.connect("notify::scale-factor", self.on_scale_factor_changed)
 
         self.closed_event = threading.Event()
+
+        load_red_entry_css()
 
         self.parent_window = parent
         self.interface_mode = interface_mode
