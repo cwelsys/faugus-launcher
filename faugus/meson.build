@@ -5,6 +5,7 @@ py.install_sources(
   'config_manager.py',
   'core.py',
   'ea_fix.py',
+  'exe_wm_class.py',
   'gamepad.py',
   'keyboard.py',
   'language_config.py',

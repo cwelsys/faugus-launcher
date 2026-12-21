@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from faugus import core, path_manager
+from faugus import core, exe_wm_class, path_manager
 
 
 class ExeWmClassTests(unittest.TestCase):
@@ -35,22 +35,22 @@ class ExeWmClassTests(unittest.TestCase):
             ("", False),
         ]:
             self.make_proton("P", text)
-            self.assertEqual(core.proton_names_windows_by_exe("P"), expected, text)
+            self.assertEqual(exe_wm_class.proton_names_windows_by_exe("P"), expected, text)
 
     def test_missing_folder_or_file(self):
-        self.assertFalse(core.proton_names_windows_by_exe("Nope"))
+        self.assertFalse(exe_wm_class.proton_names_windows_by_exe("Nope"))
         self.make_proton("NoVersion", None)
-        self.assertFalse(core.proton_names_windows_by_exe("NoVersion"))
-        self.assertFalse(core.proton_names_windows_by_exe(""))
+        self.assertFalse(exe_wm_class.proton_names_windows_by_exe("NoVersion"))
+        self.assertFalse(exe_wm_class.proton_names_windows_by_exe(""))
 
     def test_launch_umu_game_id(self):
         self.make_proton("GE", "GE-Proton11-14")
         self.make_proton("Old", "GE-Proton11-12")
-        self.assertEqual(core.launch_umu_game_id("anything", "GE"), "umu-default")
-        self.assertEqual(core.launch_umu_game_id("anything", "Old"), core.umu_game_id("anything"))
+        self.assertEqual(exe_wm_class.launch_umu_game_id("anything", "GE"), "umu-default")
+        self.assertEqual(exe_wm_class.launch_umu_game_id("anything", "Old"), core.umu_game_id("anything"))
 
     def wm(self, runner, path="/games/x/Game.exe", args="", gameid="g"):
-        return core.game_wm_class({"gameid": gameid, "runner": runner, "launch_arguments": args, "path": path})
+        return exe_wm_class.shortcut_wm_class({"gameid": gameid, "runner": runner, "launch_arguments": args, "path": path})
 
     def make_runners(self):
         self.make_proton("GE", "GE-Proton11-14")
@@ -88,6 +88,7 @@ class ExeWmClassTests(unittest.TestCase):
         self.make_runners()
         with mock.patch.object(core, "resolve_game_runner", lambda r: "GE" if r == "Default" else r):
             self.assertEqual(self.wm("Default"), "game.exe")
+
     def write_shortcut(self, body):
         apps = Path(self.tmp.name) / "applications"
         apps.mkdir(exist_ok=True)
@@ -97,7 +98,7 @@ class ExeWmClassTests(unittest.TestCase):
 
     def refresh(self, apps, runner="GE", path="/games/x/Game.exe"):
         game = {"gameid": "g", "runner": runner, "launch_arguments": "", "path": path}
-        core.refresh_shortcut_wm_class(game, [apps])
+        exe_wm_class.refresh_shortcut_wm_class(game, [apps])
 
     def test_refresh_rewrites_stale_class(self):
         self.make_runners()
@@ -125,14 +126,14 @@ class ExeWmClassTests(unittest.TestCase):
         self.assertEqual(shortcut.read_text(), body)
         empty = Path(self.tmp.name) / "empty"
         empty.mkdir()
-        core.refresh_shortcut_wm_class({"gameid": "g", "runner": "GE", "path": "/games/x/Game.exe"}, [empty, None])
+        exe_wm_class.refresh_shortcut_wm_class({"gameid": "g", "runner": "GE", "path": "/games/x/Game.exe"}, [empty, None])
         self.assertEqual(list(empty.iterdir()), [])
 
     def test_unreadable_version_is_unsupported(self):
         folder = Path(self.tmp.name) / "Bad"
         folder.mkdir()
         (folder / "version").write_bytes(b"\xff\xfeGE-Proton11-14")
-        self.assertFalse(core.proton_names_windows_by_exe("Bad"))
+        self.assertFalse(exe_wm_class.proton_names_windows_by_exe("Bad"))
 
     def test_launch_command_agrees_with_shortcut(self):
         from faugus import runner
@@ -152,7 +153,7 @@ class ExeWmClassTests(unittest.TestCase):
                     self.assertIn(expected_arg, command.split(), runner_name)
                 else:
                     self.assertNotIn("GAMEID=umu-default", command.split(), runner_name)
-                self.assertEqual(core.game_wm_class(game), expected_class, runner_name)
+                self.assertEqual(exe_wm_class.shortcut_wm_class(game), expected_class, runner_name)
 
 
 if __name__ == "__main__":

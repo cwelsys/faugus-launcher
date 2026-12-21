@@ -21,6 +21,8 @@ from faugus.core import *
 from faugus.ea_fix import *
 from faugus.steam_setup import IS_STEAM_FLATPAK
 
+from faugus import exe_wm_class
+
 GLib.set_prgname("io.github.Faugus.faugus-launcher")
 
 os.makedirs(COMPATIBILITY_DIR, exist_ok=True)
@@ -1422,7 +1424,7 @@ def build_launch_command(game):
         command_parts.append(f"LOG_DIR='{gameid}'")
         command_parts.append(f"FAUGUSID={gameid}")
         if "GAMEID=" not in launch_arguments and runner != "Steam" and not disable_umu:
-            command_parts.append(f"GAMEID={launch_umu_game_id(gameid, runner)}")
+            command_parts.append(f"GAMEID={exe_wm_class.launch_umu_game_id(gameid, runner)}")
     if sdl_enabled:
         command_parts.append("PROTON_PREFER_SDL=1")
     if wayland:
@@ -1549,8 +1551,8 @@ def main():
         if not game:
             return
 
+        exe_wm_class.refresh_shortcut_wm_class(game)
         launch_options = build_launch_command(game)
-        refresh_shortcut_wm_class(game)
         runner = FaugusRun(launch_options, None, game.get("pre_launch", ""), game.get("post_launch", ""), args.game, with_logs=args.logs, title=game.get("title", ""), exe=game.get("path", ""))
         runner.store_repair = args.repair
         runner.run()
