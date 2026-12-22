@@ -11,7 +11,7 @@ import zlib
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 
-from faugus.path_manager import BNET_CONFIG, COMPATIBILITY_DIRS, LAZYPEON, COVERS_DIR, FAUGUS_LAUNCHER_STATE_DIR, GAMES_JSON, GOG_CONFIG, GOGDL, ICONS_DIR, LEGENDARY, LEGENDARY_CONFIG, PROTON_CACHYOS
+from faugus.path_manager import AURELIA, BNET_CONFIG, COMPATIBILITY_DIRS, LAZYPEON, COVERS_DIR, FAUGUS_LAUNCHER_STATE_DIR, GAMES_JSON, GOG_CONFIG, GOGDL, ICONS_DIR, LEGENDARY, LEGENDARY_CONFIG, PROTON_CACHYOS
 
 
 def github_api_headers(url):
@@ -274,9 +274,36 @@ def sync_gog_playtime():
     return changed
 
 
+def sync_steam_playtime():
+    games = load_json_file(GAMES_JSON, [])
+    if not any(game.get("steam_app") and game.get("cloud_saves", True) for game in games):
+        return False
+    try:
+        result = subprocess.run([AURELIA, "--json", "list"], capture_output=True, text=True, timeout=120,
+                                stdin=subprocess.DEVNULL)
+        totals = {str(item["app_id"]): int(item.get("playtime_forever_minutes") or 0) * 60
+                  for item in json.loads(result.stdout) if isinstance(item, dict) and item.get("app_id")}
+    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError):
+        return False
+
+    changed = False
+    for game in games:
+        app_id = game.get("steam_app")
+        if app_id in totals and game.get("cloud_saves", True):
+            playtime = max(int(game.get("playtime") or 0), totals[app_id])
+            if playtime != game.get("playtime"):
+                game["playtime"] = playtime
+                changed = True
+    if changed:
+        save_json_file(games, GAMES_JSON)
+    return changed
+
+
 def game_wm_class(game):
     if game.get("runner") == "Steam":
         return None
+    if game.get("steam_app"):
+        return f"steam_app_{game['steam_app']}"
     match = re.search(r'(?:^|\s)GAMEID=["\']?(\S+?)["\']?(?:\s|$)', game.get("launch_arguments", "") or "")
     umu_id = match.group(1) if match else umu_game_id(game.get("gameid", ""))
     if re.fullmatch(r"umu-\w+", umu_id):
@@ -599,4 +626,5 @@ def version_key(v):
 if __name__ == "__main__":
     epic_changed = sync_epic_playtime()
     gog_changed = sync_gog_playtime()
-    raise SystemExit(0 if epic_changed or gog_changed else 1)
+    steam_changed = sync_steam_playtime()
+    raise SystemExit(0 if epic_changed or gog_changed or steam_changed else 1)

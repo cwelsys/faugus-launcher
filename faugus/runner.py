@@ -19,7 +19,7 @@ from threading import Thread, Event
 from faugus.config_manager import *
 from faugus.core import *
 from faugus.ea_fix import *
-from faugus.steam_setup import IS_STEAM_FLATPAK
+from faugus.steam_setup import IS_STEAM_FLATPAK, steam_installed_game
 
 from faugus import exe_wm_class
 
@@ -82,8 +82,14 @@ def warm_up_gpu():
         pass
 
 
+NO_SPACE = re.compile(r"not enough (?:available )?(?:disk )?space|no space left on device|errno 28|os error 28", re.I)
+NO_SPACE_SIZES = (
+    re.compile(r"(?P<free>[\d.]+) GiB < (?P<needed>[\d.]+) GiB"),
+    re.compile(r"needs (?P<needed>[\d.]+) GiB but only (?P<free>[\d.]+) GiB free"),
+)
+
 STATUS_LINE = re.compile(
-    "Downloading|Updating|UMU-Launcher|Legendary|GOGDL|Battle.net|Epic Integration|BattlEye|Easy Anti-Cheat|Proton Voice Files|"
+    "Downloading|Updating|UMU-Launcher|Aurelia|Legendary|GOGDL|Battle.net|Epic Integration|BattlEye|Easy Anti-Cheat|Proton Voice Files|"
     "GE-Proton|Proton-CachyOS|DW-Proton|Proton-Wineland|steamrt3|steamrt4|SteamLinuxRuntime"
 )
 
@@ -215,6 +221,7 @@ class FaugusRun:
         self.gog_app = ""
         self.bnet_app = ""
         self.bnet_license = ""
+        self.steam_app = ""
         self.store_progress = None
         self.store_process = None
         self.store_stopped = False
@@ -261,6 +268,8 @@ class FaugusRun:
         self.gog_app = os.environ.pop("GOG_APP", "")
         self.bnet_app = os.environ.pop("BNET_APP", "")
         self.bnet_license = os.environ.pop("BNET_LICENSE", "")
+        self.steam_app = os.environ.pop("STEAM_APP", "")
+        _env_set.discard("STEAM_APP")
         _env_set.discard("GOG_APP")
         self.cloud_saves = os.environ.pop("CLOUD_SAVES", "")
         _env_set.discard("CLOUD_SAVES")
@@ -370,6 +379,7 @@ class FaugusRun:
             "legendary": [LEGENDARY],
             "gogdl": [GOGDL],
             "lazypeon": [LAZYPEON],
+            "aurelia": [AURELIA],
             "epic-integration": [FAKE_EPIC_EXE],
         }
         self.components = [name for name, wanted in (
@@ -379,6 +389,7 @@ class FaugusRun:
             ("legendary", bool(self.epic_app)),
             ("gogdl", bool(self.gog_app)),
             ("lazypeon", bool(self.bnet_app)),
+            ("aurelia", bool(self.steam_app)),
             ("epic-integration", bool(self.epic_app) and windows),
         ) if wanted]
         self.components_exists = all(os.path.exists(f) for name in self.components for f in component_files[name])
@@ -516,7 +527,8 @@ class FaugusRun:
 
         if (self.epic_app and not self.prepare_epic_game(start_and_watch, force_off)) or \
                 (self.gog_app and not self.prepare_gog_game(start_and_watch, force_off)) or \
-                (self.bnet_app and not self.prepare_bnet_game(start_and_watch, force_off)):
+                (self.bnet_app and not self.prepare_bnet_game(start_and_watch, force_off)) or \
+                (self.steam_app and not self.prepare_steam_game(start_and_watch, force_off)):
             def finish():
                 self.close_splash_window()
                 self.loop.quit()
@@ -563,9 +575,9 @@ class FaugusRun:
     def store_library(self, field):
         return expand_path((load_game_from_json(self.gameid) or {}).get(field, ""))
 
-    def show_store_status(self, status, progress=True, stoppable=False):
+    def show_store_status(self, status, progress=True, stoppable=False, title=True):
         def update():
-            self.splash_label(status + "\\n" + self.title)
+            self.splash_label(status + "\\n" + self.title if title else status)
             if progress:
                 self.show_progress()
             else:
@@ -578,11 +590,31 @@ class FaugusRun:
 
     def run_store_command(self, start_and_watch, command):
         self.store_progress = {}
+        self.store_space = None
         process = start_and_watch(command)
         error = epic_error("\n".join(self.store_progress.get("errors", [])))
         self.store_progress = None
         self.store_process = None
         return process, error
+
+    def check_store_space(self, text):
+        if not NO_SPACE.search(text):
+            return
+        sizes = next((match for match in (pattern.search(text) for pattern in NO_SPACE_SIZES) if match), None)
+        if sizes:
+            self.store_space = tuple(int(float(sizes.group(key)) * 1024 ** 3) for key in ("needed", "free"))
+        elif self.store_space is None:
+            self.store_space = ()
+
+    def show_install_failure(self, error):
+        if self.store_space is None:
+            self.show_message(_("Failed to install %s") % self.title, error)
+        elif self.store_space:
+            needed, free = (GLib.format_size(size) for size in self.store_space)
+            self.show_message(_("Not enough space to install %s") % self.title,
+                              _("It needs %s, but only %s is free.") % (needed, free))
+        else:
+            self.show_message(_("Not enough space to install %s") % self.title)
 
     def installed_in_library(self, installed, library):
         path = os.path.normpath(installed.get("install_path", ""))
@@ -634,7 +666,7 @@ class FaugusRun:
             if self.store_stopped or self.clear_stop_request():
                 return False
             if not epic_installed_game(self.epic_app):
-                self.show_message(_("Failed to install %s") % self.title, error)
+                self.show_install_failure(error)
                 return False
             if self.store_repair:
                 self.show_repair_result(error, error)
@@ -777,7 +809,7 @@ class FaugusRun:
                 self.show_repair_result(process.returncode != 0, error)
                 return False
             if not bnet_installed_game(self.bnet_app):
-                self.show_message(_("Failed to install %s") % self.title, error)
+                self.show_install_failure(error)
                 return False
             if not installed:
                 self.show_store_status(_("Installed"), progress=False)
@@ -790,6 +822,13 @@ class FaugusRun:
             if self.bnet_license:
                 command += ["--license", self.bnet_license]
             result = subprocess.run(command, capture_output=True, text=True, env=child_env())
+            page = epic_error(result.stderr)
+            if page.startswith(("CHECKPOINT ", "SIGN_IN ")):
+                login = [sys.executable, "-m", "faugus.launcher", "--bnet-login"]
+                if page.startswith("CHECKPOINT "):
+                    login.append(page.split(" ", 1)[1].strip())
+                if subprocess.run(login, env=subprocess_env()).returncode == 0:
+                    result = subprocess.run(command, capture_output=True, text=True, env=child_env())
             print(result.stderr, end="")
             try:
                 params = json.loads(result.stdout)
@@ -833,6 +872,57 @@ class FaugusRun:
                     return installed
         return None
 
+    def prepare_steam_game(self, start_and_watch, force_off):
+        self.clear_stop_request()
+        installed = steam_installed_game(self.steam_app)
+        command = None
+        if not installed:
+            command = [AURELIA, "--json", "install", self.steam_app, "--platform", "windows"]
+            library = self.store_library("steam_library")
+            if library:
+                command += ["--library", library]
+            self.show_store_status(_("Installing"))
+        elif self.store_repair:
+            command = [AURELIA, "--json", "verify", self.steam_app]
+            self.show_store_status(_("Verifying"), stoppable=True)
+        elif not force_off:
+            command = [AURELIA, "--json", "update", self.steam_app]
+
+        if command:
+            process, error = self.run_store_command(start_and_watch, command)
+            if self.store_stopped or self.clear_stop_request():
+                return False
+            if self.store_repair:
+                self.show_repair_result(process.returncode != 0, error)
+                return False
+            if not steam_installed_game(self.steam_app):
+                self.show_install_failure(error)
+                return False
+            if not installed:
+                self.show_store_status(_("Installed"), progress=False)
+
+        if self.cloud_saves and (self.splash_process or self.splash_allowed):
+            self.show_store_status(_("Syncing saves"), title=False)
+        tokens = shlex.split(self.message)
+        position = tokens.index(UMU_RUN) if UMU_RUN in tokens else len(tokens)
+        arguments = shlex.join(tokens[position + 1:])
+        prefix = expand_path((load_game_from_json(self.gameid) or {}).get("prefix", ""))
+        options = ["--prefix", prefix] if prefix else ["--no-prefix"]
+        options += ["--launch-options", "%command% " + arguments] if arguments else ["--no-launch-options"]
+        options += ["--cloud-sync", "on" if self.cloud_saves else "off"]
+        subprocess.run([AURELIA, "config", "game", self.steam_app] + options, capture_output=True, env=child_env())
+
+        targets = (aurelia_output([AURELIA, "--json", "launch-targets", self.steam_app]) or {}).get("targets") or []
+        native = any(target.get("default") and target.get("platform") == "linux"
+                     for target in targets if isinstance(target, dict))
+        play = [AURELIA, "play", self.steam_app, "--no-update"]
+        protonpath = os.environ.get("PROTONPATH", "")
+        if not native and protonpath:
+            play += ["--proton", os.path.basename(protonpath.rstrip("/"))]
+        set_env("AURELIA_NO_DAEMON", "1")
+        self.message = shlex.join(tokens[:position] + play)
+        return True
+
     def prepare_gog_game(self, start_and_watch, force_off):
         self.clear_stop_request()
         library = self.store_library("gog_library") or os.path.expanduser("~/Games")
@@ -871,7 +961,7 @@ class FaugusRun:
             if not installed:
                 path = os.path.join(library, folder)
                 if process.returncode != 0 or not gog_play_task(path, self.gog_app):
-                    self.show_message(_("Failed to install %s") % self.title, error)
+                    self.show_install_failure(error)
                     return False
                 installed = set_gog_installed(self.gog_app, path)
                 self.show_store_status(_("Installed"), progress=False)
@@ -1089,6 +1179,10 @@ class FaugusRun:
 
     def check_store_output(self, clean_line):
         progress = self.store_progress
+        self.check_store_space(clean_line)
+        if clean_line.startswith("{"):
+            self.check_aurelia_output(clean_line)
+            return
         if "ERROR:" in clean_line or "CRITICAL:" in clean_line or "Failure:" in clean_line:
             progress.setdefault("errors", []).append(clean_line)
             return
@@ -1146,6 +1240,43 @@ class FaugusRun:
 
         GLib.idle_add(update_progress)
 
+    def check_aurelia_output(self, clean_line):
+        try:
+            event = json.loads(clean_line)
+        except ValueError:
+            return
+        if not isinstance(event, dict):
+            return
+        if event.get("error"):
+            self.store_progress.setdefault("errors", []).append("ERROR: " + str(event["error"]))
+            return
+        total = event.get("total_bytes")
+        if event.get("event") != "progress" or not total:
+            return
+        verifying = event.get("state") == "verifying"
+        downloaded = int(event.get("bytes_downloaded") or 0)
+        fetch = event.get("fetch_bytes")
+        done, size = (downloaded - int(event.get("reused_bytes") or 0), fetch) if fetch else (downloaded, int(total))
+        if done <= 0:
+            return
+        action = _("Verifying") if verifying else _("Downloading") if done < size else _("Installing")
+        detail = GLib.format_size(done) + " / " + GLib.format_size(size) if done < size else ""
+        if action == _("Downloading") and event.get("speed_bps"):
+            detail += f" ({GLib.format_size(int(event['speed_bps']))}/s)"
+        if action == _("Downloading") and event.get("eta_seconds"):
+            eta = int(event["eta_seconds"])
+            detail += "\\n" + _("Time remaining: %s") % f"{eta // 3600:02}:{eta // 60 % 60:02}:{eta % 60:02}"
+        fraction = done / size if done < size else None
+
+        def update_progress():
+            self.splash_label(action + "\\n" + self.title)
+            self.splash_send(f"DETAIL {detail}")
+            self.show_progress(fraction)
+            self.splash_send("STOPPABLE")
+            return False
+
+        GLib.idle_add(update_progress)
+
     def check_game_output(self, clean_line):
         if self.store_progress is not None:
             self.check_store_output(clean_line)
@@ -1173,7 +1304,7 @@ class FaugusRun:
                     self.show_splash()
 
             component = next((c for c in (
-                "BattlEye and Easy Anti-Cheat", "UMU-Launcher", "Legendary", "GOGDL", "Battle.net", "Epic Integration", "BattlEye", "Easy Anti-Cheat", "GE-Proton",
+                "BattlEye and Easy Anti-Cheat", "UMU-Launcher", "Aurelia", "Legendary", "GOGDL", "Battle.net", "Epic Integration", "BattlEye", "Easy Anti-Cheat", "GE-Proton",
                 "Proton-CachyOS", "DW-Proton", "Proton-Wineland", "Proton Voice Files",
             ) if c in clean_line), None)
             if component is None and ("steamrt3" in clean_line or "steamrt4" in clean_line or "SteamLinuxRuntime" in clean_line):
@@ -1215,11 +1346,16 @@ class FaugusRun:
             return
 
         ignore = ("bash", "sh", "python")
+        if self.steam_app:
+            ignore += ("bwrap", "aureliaworks", "entry-point", "pressure-vessel", "pv-", "srt-", "steam-runtime", "linux-gnu-", "proton")
 
         while True:
             try:
                 for child in parent.children(recursive=True):
-                    name = child.name().lower()
+                    try:
+                        name = child.name().lower()
+                    except psutil.NoSuchProcess:
+                        continue
 
                     if any(x in name for x in ignore):
                         continue
@@ -1498,6 +1634,7 @@ def build_launch_command(game):
     gog_app = game.get("gog_app", "")
     bnet_app = game.get("bnet_app", "")
     bnet_license = game.get("bnet_license", "")
+    steam_app = game.get("steam_app", "")
 
     if gameid == "ea-app":
         path = update_ea_path(prefix)
@@ -1514,7 +1651,9 @@ def build_launch_command(game):
         command_parts.append(f"BNET_APP={shlex.quote(bnet_app)}")
     if bnet_app and bnet_license:
         command_parts.append(f"BNET_LICENSE={shlex.quote(bnet_license)}")
-    if (epic_app or gog_app) and game.get("cloud_saves", True):
+    if steam_app:
+        command_parts.append(f"STEAM_APP={shlex.quote(steam_app)}")
+    if (epic_app or gog_app or steam_app) and game.get("cloud_saves", True):
         command_parts.append("CLOUD_SAVES=1")
     if gameid:
         command_parts.append(f"LOG_DIR='{gameid}'")
@@ -1568,7 +1707,8 @@ def build_launch_command(game):
     if runner != "Steam" and not disable_umu:
         command_parts.append(f"'{UMU_RUN}'")
 
-    if addapp_enabled == "addapp_enabled" and not epic_app and not gog_app and not bnet_app:
+    store = epic_app or gog_app or bnet_app or steam_app
+    if addapp_enabled == "addapp_enabled" and not store:
         command_parts.append(shlex.quote(addapp_bat))
     elif runner == "Steam":
         steam_arguments = "-nobigpicture -nochatui -nofriendsui -silent -applaunch"
@@ -1576,13 +1716,20 @@ def build_launch_command(game):
         if IS_FLATPAK:
             steam_cmd = f"flatpak-spawn --host {steam_cmd}"
         command_parts.append(f"{steam_cmd} {steam_arguments} {path}")
-    elif not epic_app and not gog_app and not bnet_app:
+    elif not store:
         command_parts.append(shlex.quote(path))
 
     if game_arguments:
         command_parts.append(game_arguments)
 
     return " ".join(command_parts)
+
+
+def aurelia_output(command):
+    try:
+        return json.loads(subprocess.run(command, capture_output=True, text=True, env=child_env()).stdout)
+    except (OSError, ValueError):
+        return None
 
 
 def load_game_from_json(gameid):

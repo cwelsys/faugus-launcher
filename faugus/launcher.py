@@ -576,9 +576,13 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             monitor = Gio.File.new_for_path(path).monitor_file(Gio.FileMonitorFlags.NONE, None)
             monitor.connect("changed", lambda *_args: self.check_running())
             self.file_monitors.append(monitor)
+        for library in steam_libraries():
+            monitor = Gio.File.new_for_path(str(library / "steamapps")).monitor_directory(Gio.FileMonitorFlags.NONE, None)
+            monitor.connect("changed", lambda *_args: self.check_running())
+            self.file_monitors.append(monitor)
         GLib.timeout_add(1000, self.check_running)
 
-        if any((game.epic_app or game.gog_app) and game.cloud_saves for game in self.games):
+        if any((game.epic_app or game.gog_app or game.steam_app) and game.cloud_saves for game in self.games):
             self.pull_store_playtime()
 
     def pull_store_playtime(self):
@@ -901,7 +905,9 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
 
     def extract_store_icon(self, game):
         installed = store_installed_game(game)
-        exe = os.path.join(installed.get("install_path", ""), installed.get("executable", ""))
+        if not installed or not installed.get("executable"):
+            return
+        exe = os.path.join(installed["install_path"], installed["executable"])
 
         def worker():
             icon = self.extract_best_icon(exe, game.gameid)
@@ -3947,7 +3953,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
 
         check_prefix = Gtk.CheckButton(label=_("Delete the prefix:"))
         check_prefix.set_halign(Gtk.Align.START)
-        if os.path.basename(game.prefix) != "default" and game.runner not in ("Linux-Native", "Steam"):
+        if game.prefix and os.path.basename(game.prefix) != "default" and game.runner not in ("Linux-Native", "Steam"):
             info.append(check_prefix)
             info_label(game.prefix, Pango.WrapMode.CHAR).add_css_class("dim-label")
             pfx_count = prefixes_count(game.prefix)
@@ -5078,7 +5084,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             platform = "gog"
         elif game.bnet_app:
             platform = "battlenet"
-        elif game.runner == "Steam":
+        elif game.steam_app or game.runner == "Steam":
             platform = "steam"
         elif game.runner == "Linux-Native":
             platform = "linux"
@@ -6752,14 +6758,8 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             if status == 0 and STORES[store_id]["account"]():
                 self.on_button_play_clicked(None, game, with_logs)
 
-        def open_login(confirmed):
-            if not confirmed:
-                self._store_login_open = False
-                return
-            tray_only_spawn(["faugus.launcher", STORES[store_id]["login"]], on_exit=on_exit)
-
         self._store_login_open = True
-        confirm_store_login(self, store_id, open_login)
+        tray_only_spawn(["faugus.launcher", STORES[store_id]["login"]], on_exit=on_exit)
 
     def stop_running_game(self, gameid):
         request_game_stop(gameid)
@@ -6780,7 +6780,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
 
         self.reload_playtimes()
         self.sync_last_played_order(game)
-        if any(g.gameid == game and (g.epic_app or g.gog_app) and g.cloud_saves for g in self.games):
+        if any(g.gameid == game and (g.epic_app or g.gog_app or g.steam_app) and g.cloud_saves for g in self.games):
             self.pull_store_playtime()
 
         if self.current_sort_id == "playtime":
@@ -6934,7 +6934,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         edit_game_dialog.set_title_silently(game.title)
         edit_game_dialog._artwork_title = game.title
         edit_game_dialog._steamgriddb_suggestion_id = getattr(game, "steamgriddb_id", "") or None
-        edit_game_dialog._steamgriddb_steam_appid = game.path if game_runner == "Steam" else None
+        edit_game_dialog._steamgriddb_steam_appid = game.steam_app or (game.path if game_runner == "Steam" else None)
         edit_game_dialog.entry_path.set_text(game.path)
         edit_game_dialog.entry_prefix.set_text(game.prefix)
         edit_game_dialog.launch_arguments = game.launch_arguments
@@ -7698,7 +7698,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         game_directory = os.path.dirname(expand_path(game.path))
         desktop_file_content = build_desktop_file_content(
             game.title, f'--game {game.gameid}', new_icon_path, game_directory,
-            game_wm_class({"gameid": game.gameid, "runner": game.runner, "launch_arguments": game.launch_arguments})
+            game_wm_class({"gameid": game.gameid, "runner": game.runner, "steam_app": game.steam_app, "launch_arguments": game.launch_arguments})
         )
 
         os.makedirs(APP_DIR, exist_ok=True)
@@ -8174,7 +8174,7 @@ class Settings(Gtk.Box):
         self.button_winecfg_default.set_size_request(120, -1)
 
         self.checkbox_cloud_saves = Gtk.CheckButton(label=_("Cloud Sync"))
-        self.checkbox_cloud_saves.set_tooltip_text(_("Syncs the saves and playtime of GOG and Epic Games with the cloud"))
+        self.checkbox_cloud_saves.set_tooltip_text(_("Syncs the saves and playtime of Steam, GOG and Epic Games with the cloud"))
         create_mangohud_gamemode_checkboxes(self)
         self.checkbox_sdl = Gtk.CheckButton(label="SDL")
         self.checkbox_sdl.set_tooltip_text(_("May fix gamepad issues with some games"))
@@ -8843,6 +8843,8 @@ class Game:
         bnet_app="",
         bnet_library="",
         bnet_license="",
+        steam_app="",
+        steam_library="",
         wayland="",
         wow64="",
         gpu="",
@@ -8890,6 +8892,8 @@ class Game:
         self.bnet_app = bnet_app
         self.bnet_library = bnet_library
         self.bnet_license = bnet_license
+        self.steam_app = steam_app
+        self.steam_library = steam_library
         self.wayland = wayland
         self.wow64 = wow64
         self.gpu = gpu
@@ -8957,10 +8961,294 @@ def style_webview_scrollbars(webview):
         css, WebKit.UserContentInjectedFrames.ALL_FRAMES, WebKit.UserStyleLevel.USER, None, None))
 
 
+class SteamLoginDialog(Gtk.Dialog):
+    def __init__(self):
+        super().__init__(title=_("Sign in to Steam"))
+        apply_titlebar_preference(self)
+        hide_dialog_action_area(self)
+        self.set_resizable(False)
+        self.closed_event = threading.Event()
+        self.process = None
+        self.qr_process = None
+        self.qr_started = 0
+        self.waiting_guard = False
+
+        box_fields = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box_fields.set_margin_start(20)
+        box_fields.set_margin_end(20)
+        box_fields.set_margin_top(20)
+        box_fields.set_margin_bottom(20)
+        box_fields.set_valign(Gtk.Align.CENTER)
+
+        self.entry_username = Gtk.Entry()
+        self.entry_password = Gtk.PasswordEntry()
+        self.entry_password.set_show_peek_icon(True)
+        self.label_guard = Gtk.Label()
+        self.label_guard.set_halign(Gtk.Align.START)
+        self.entry_guard = Gtk.Entry()
+        self.label_guard.set_visible(False)
+        self.entry_guard.set_visible(False)
+        for text, widget in ((_("Username"), self.entry_username), (_("Password"), self.entry_password),
+                             (None, self.label_guard), (None, self.entry_guard)):
+            if text:
+                label = Gtk.Label(label=text)
+                label.set_halign(Gtk.Align.START)
+                box_fields.append(label)
+            box_fields.append(widget)
+        for entry in (self.entry_username, self.entry_password, self.entry_guard):
+            entry.connect("activate", self.on_button_login_clicked)
+
+        self.box_qr = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.box_qr.set_margin_start(20)
+        self.box_qr.set_margin_end(20)
+        self.box_qr.set_margin_top(20)
+        self.box_qr.set_margin_bottom(20)
+        self.box_qr.set_valign(Gtk.Align.CENTER)
+        self.picture_qr = Gtk.Image()
+        self.picture_qr.set_pixel_size(200)
+        self.spinner_qr = Gtk.Spinner()
+        self.spinner_qr.set_size_request(32, 32)
+        self.spinner_qr.set_halign(Gtk.Align.CENTER)
+        self.spinner_qr.set_valign(Gtk.Align.CENTER)
+        self.stack_qr = Gtk.Stack()
+        self.stack_qr.set_size_request(200, 200)
+        self.stack_qr.set_halign(Gtk.Align.CENTER)
+        self.stack_qr.add_named(self.spinner_qr, "loading")
+        self.stack_qr.add_named(self.picture_qr, "qr")
+        self.box_qr.append(self.stack_qr)
+
+        self.box_columns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        self.box_columns.set_homogeneous(True)
+        self.box_columns.set_size_request(320, -1)
+        self.box_columns.append(box_fields)
+        self.box_columns.append(self.box_qr)
+
+        self.label_status = Gtk.Label()
+        self.label_status.set_wrap(True)
+        self.label_status.set_max_width_chars(1)
+        self.label_status.set_justify(Gtk.Justification.CENTER)
+        self.label_status.set_margin_start(20)
+        self.label_status.set_margin_end(20)
+        self.label_status.set_margin_bottom(20)
+        self.label_status.set_visible(False)
+
+        box_frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        box_frame.append(self.box_columns)
+        box_frame.append(self.label_status)
+        frame = Gtk.Frame()
+        frame.set_margin_start(10)
+        frame.set_margin_end(10)
+        frame.set_margin_top(10)
+        frame.set_margin_bottom(10)
+        frame.set_child(box_frame)
+
+        button_cancel = Gtk.Button(label=_("Cancel"))
+        button_cancel.connect("clicked", lambda button: self.response(Gtk.ResponseType.CANCEL))
+        self.button_login = Gtk.Button(label=_("Sign in"))
+        self.button_login.connect("clicked", self.on_button_login_clicked)
+
+        content_area = self.get_content_area()
+        content_area.append(frame)
+        content_area.append(build_bottom_button_box(button_cancel, self.button_login))
+
+        try:
+            import qrcode
+            self.qr = qrcode
+        except ImportError:
+            self.qr = None
+
+        self.connect("response", self.on_response)
+        self.set_busy(True, _("Loading..."))
+        present_dialog(self)
+        run_in_background(lambda: idle_add_while_open(self.closed_event, self.on_ready, ensure_aurelia()))
+
+    def on_ready(self, ready):
+        if not ready:
+            self.show_status(_("Failed to download Aurelia"))
+            return False
+        self.set_busy(False)
+        self.show_status("")
+        self.box_qr.set_visible(self.qr is not None)
+        if self.qr is not None:
+            self.start_qr()
+        self.entry_username.grab_focus()
+        return False
+
+    def aurelia_login(self, *args, password=None):
+        env = {**os.environ, "AURELIA_NO_DAEMON": "1"}
+        if password is not None:
+            env["AURELIA_PASSWORD"] = password
+        return subprocess.Popen([AURELIA, "--json", "login", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, env=env)
+
+    def start_qr(self):
+        self.stop_qr()
+        self.show_qr(None)
+        self.qr_started = GLib.get_monotonic_time()
+        self.qr_process = self.aurelia_login("--qr")
+        run_in_background(self.read_login_output, self.qr_process, self.on_qr_event, self.on_qr_finished)
+
+    def stop_qr(self):
+        process, self.qr_process = self.qr_process, None
+        if process and process.poll() is None:
+            process.kill()
+
+    def show_qr(self, texture):
+        self.picture_qr.set_from_paintable(texture)
+        self.spinner_qr.set_spinning(texture is None)
+        self.stack_qr.set_visible_child_name("loading" if texture is None else "qr")
+
+    def qr_texture(self, url):
+        code = self.qr.QRCode(border=2)
+        code.add_data(url)
+        code.make(fit=True)
+        matrix = code.get_matrix()
+        scale = max(1, 200 // len(matrix))
+        size = len(matrix) * scale
+        pixels = bytearray()
+        for row in matrix:
+            pixels += b"".join((b"\x00\x00\x00" if cell else b"\xff\xff\xff") * scale for cell in row) * scale
+        return Gdk.MemoryTexture.new(size, size, Gdk.MemoryFormat.R8G8B8, GLib.Bytes.new(bytes(pixels)), size * 3)
+
+    def on_qr_event(self, process, event):
+        if process is not self.qr_process:
+            return False
+        if event.get("event") == "qr_challenge" and event.get("url"):
+            self.show_qr(self.qr_texture(event["url"]))
+        elif event.get("event") == "qr_scanned":
+            self.set_busy(True, _("Approve this sign-in in your Steam Mobile app."))
+        return False
+
+    def on_qr_finished(self, process, result):
+        if process is not self.qr_process:
+            return False
+        self.qr_process = None
+        if result.get("logged_in") or result.get("ok"):
+            self.response(Gtk.ResponseType.OK)
+            return False
+        self.set_busy(False)
+        if GLib.get_monotonic_time() - self.qr_started > 30_000_000:
+            self.start_qr()
+        else:
+            self.box_qr.set_visible(False)
+            self.show_status(self.error_text(result.get("error")) or _("QR sign-in is unavailable"))
+        return False
+
+    def set_busy(self, busy, text=""):
+        self.box_columns.set_sensitive(not busy)
+        self.button_login.set_sensitive(not busy)
+        if busy:
+            self.show_status(text)
+
+    def error_text(self, error):
+        parts = []
+        for part in str(error or "").split(": "):
+            if part and part not in parts:
+                parts.append(part)
+        return ": ".join(parts)
+
+    def show_status(self, text):
+        self.label_status.set_text(text)
+        self.label_status.set_visible(bool(text))
+
+    def on_button_login_clicked(self, *args):
+        if self.waiting_guard:
+            code = self.entry_guard.get_text().strip()
+            if not code:
+                return
+            self.waiting_guard = False
+            self.set_busy(True, _("Signing in..."))
+            self.process.stdin.write(code + "\n")
+            self.process.stdin.flush()
+            return
+
+        username = self.entry_username.get_text().strip()
+        password = self.entry_password.get_text()
+        if not username or not password:
+            return
+        self.stop_qr()
+        self.box_qr.set_visible(False)
+        self.set_busy(True, _("Signing in..."))
+        self.process = self.aurelia_login("-u", username, password=password)
+        run_in_background(self.read_login_output, self.process, self.on_event, self.on_finished)
+
+    def read_login_output(self, process, on_event, on_finished):
+        for line in process.stderr:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict):
+                idle_add_while_open(self.closed_event, on_event, process, event)
+        output = process.stdout.read()
+        process.wait()
+        result = {}
+        for line in output.splitlines():
+            try:
+                data = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(data, dict):
+                result.update(data)
+        idle_add_while_open(self.closed_event, on_finished, process, result)
+
+    def on_event(self, process, event):
+        kind = event.get("event")
+        if kind == "confirmation_methods" and "device_confirmation" in event.get("methods", []):
+            self.show_status(_("Approve this sign-in in your Steam Mobile app."))
+        elif kind == "guard_required" and event.get("type") in ("email", "device"):
+            if event["type"] == "email":
+                self.label_guard.set_text(_("Steam Guard code sent to your email"))
+            else:
+                self.label_guard.set_text(_("Steam Guard code from your Steam Mobile app"))
+            self.label_guard.set_visible(True)
+            self.entry_guard.set_visible(True)
+            self.waiting_guard = True
+            self.set_busy(False)
+            self.entry_username.set_sensitive(False)
+            self.entry_password.set_sensitive(False)
+            self.show_status("")
+            self.entry_guard.grab_focus()
+        elif kind == "guard_required" and event.get("type") == "device_confirmation":
+            self.show_status(_("Approve this sign-in in your Steam Mobile app, then sign in again."))
+        elif event.get("error"):
+            self.show_status(self.error_text(event["error"]))
+        return False
+
+    def on_finished(self, process, result):
+        if process is not self.process:
+            return False
+        self.process = None
+        self.waiting_guard = False
+        if result.get("logged_in"):
+            self.response(Gtk.ResponseType.OK)
+            return False
+        self.label_guard.set_visible(False)
+        self.entry_guard.set_visible(False)
+        self.entry_guard.set_text("")
+        self.entry_username.set_sensitive(True)
+        self.entry_password.set_sensitive(True)
+        self.set_busy(False)
+        message = result.get("error") or result.get("message")
+        self.show_status(self.error_text(message) if message else _("Sign-in failed"))
+        if self.qr is not None:
+            self.box_qr.set_visible(True)
+            self.start_qr()
+        return False
+
+    def on_response(self, dialog, response):
+        self.closed_event.set()
+        self.stop_qr()
+        if self.process and self.process.poll() is None:
+            self.process.kill()
+        self.process = None
+
+
 class EpicLoginDialog(Gtk.Dialog):
     login_url = EPIC_LOGIN_URL
     user_agent = EPIC_USER_AGENT
     code_parameter = "code"
+    hidden = False
 
     def __init__(self, title=None):
         super().__init__(title=title or _("Sign in to Epic Games"))
@@ -8983,7 +9271,7 @@ class EpicLoginDialog(Gtk.Dialog):
 
         gi.require_version("WebKit", "6.0")
         from gi.repository import WebKit
-        self.webview = WebKit.WebView(network_session=WebKit.NetworkSession.new_ephemeral())
+        self.webview = WebKit.WebView(network_session=self.network_session())
         self.webview.set_size_request(480, 640)
         self.webview.set_vexpand(True)
         if self.user_agent:
@@ -8997,7 +9285,8 @@ class EpicLoginDialog(Gtk.Dialog):
         content_area.append(self.label_status)
         content_area.append(self.webview)
         self.maximize()
-        self.present()
+        if not self.hidden:
+            self.present()
         style_webview_scrollbars(self.webview)
 
     def show_status(self, text):
@@ -9031,6 +9320,10 @@ class EpicLoginDialog(Gtk.Dialog):
         if code and not self.signing_in:
             self.sign_in(webview, code[0])
         return True
+
+    def network_session(self):
+        from gi.repository import WebKit
+        return WebKit.NetworkSession.new_ephemeral()
 
     def is_redirect(self, url):
         return url.hostname == "localhost"
@@ -9099,18 +9392,41 @@ class BnetLoginDialog(EpicLoginDialog):
     code_parameter = "ST"
 
     def __init__(self):
+        page = next((arg for arg in sys.argv if arg.startswith("https://")), "")
+        if self.is_battle_net(urllib.parse.urlsplit(page)):
+            self.login_url = page
+            self.hidden = True
         super().__init__(title=_("Sign in to Battle.net"))
+        if self.hidden:
+            GLib.timeout_add_seconds(10, self.reveal)
+
+    def reveal(self):
+        if not self.closed_event.is_set() and not self.signing_in:
+            self.present()
+        return False
+
+    def network_session(self):
+        from gi.repository import WebKit
+        os.makedirs(BNET_WEB, mode=0o700, exist_ok=True)
+        session = WebKit.NetworkSession.new(BNET_WEB, os.path.join(BNET_WEB, "cache"))
+        session.get_cookie_manager().set_persistent_storage(os.path.join(BNET_WEB, "cookies.sqlite"),
+                                                            WebKit.CookiePersistentStorage.SQLITE)
+        return session
+
+    def is_battle_net(self, url):
+        host = url.hostname or ""
+        return url.scheme == "https" and (host == "battle.net" or host.endswith(".battle.net"))
 
     def is_redirect(self, url):
-        host = url.hostname or ""
-        battle_net = url.scheme == "https" and (host == "battle.net" or host.endswith(".battle.net"))
-        loopback = url.scheme == "http" and host in ("localhost", "127.0.0.1", "::1")
-        return (battle_net or loopback) and "ST" in urllib.parse.parse_qs(url.query)
+        loopback = url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1", "::1")
+        return (self.is_battle_net(url) or loopback) and "ST" in urllib.parse.parse_qs(url.query)
 
     def login(self, code):
         return login_bnet_account(code)
 
     def on_login_finished(self, error):
+        if error:
+            self.present()
         if error.startswith("CHECKPOINT "):
             self.signing_in = False
             self.webview.set_visible(True)
@@ -9582,6 +9898,10 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         self.button_store_library.set_child(Gtk.Image.new_from_icon_name("faugus-find-symbolic"))
         self.button_store_library.set_size_request(50, -1)
         self.button_store_library.connect("clicked", self.on_button_store_library_clicked)
+        self.combobox_store_library = IdComboBox()
+        self.combobox_store_library.set_hexpand(True)
+        self.combobox_store_library.connect("changed", self.on_combobox_store_library_changed)
+        self.store_libraries = {}
 
         self.label_title = Gtk.Label(label=_("Title"))
         self.label_title.set_halign(Gtk.Align.START)
@@ -9679,7 +9999,7 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         self.entry_game_arguments.set_tooltip_text("-d3d11 -fullscreen")
 
         self.checkbox_cloud_saves = Gtk.CheckButton(label=_("Cloud Sync"))
-        self.checkbox_cloud_saves.set_tooltip_text(_("Syncs the saves and playtime of GOG and Epic Games with the cloud"))
+        self.checkbox_cloud_saves.set_tooltip_text(_("Syncs the saves and playtime of Steam, GOG and Epic Games with the cloud"))
         self.checkbox_cloud_saves.set_visible(False)
         create_mangohud_gamemode_checkboxes(self)
         self.checkbox_sdl = Gtk.CheckButton(label="SDL")
@@ -9922,6 +10242,7 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         self.grid_store_library.attach(self.label_store_library, 0, 0, 1, 1)
         self.grid_store_library.attach(self.entry_store_library, 0, 1, 3, 1)
         self.grid_store_library.attach(self.button_store_library, 3, 1, 1, 1)
+        self.grid_store_library.attach(self.combobox_store_library, 0, 2, 4, 1)
 
         self.grid_title.attach(self.label_title, 0, 0, 4, 1)
         self.grid_title.attach(self.entry_title, 0, 1, 4, 1)
@@ -10716,6 +11037,14 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
             self.grid_store_user.set_visible(True)
             self.grid_store_title.set_visible(True)
             self.grid_store_library.set_visible(True)
+            libraries = "libraries" in STORES[active_id]
+            self.entry_store_library.set_visible(not libraries)
+            self.button_store_library.set_visible(not libraries)
+            self.combobox_store_library.set_visible(libraries)
+            if libraries:
+                self.checkbox_shortcut_steam.set_visible(False)
+                self.combobox_steam_shortcut_user.set_visible(False)
+                self.load_store_libraries(active_id)
             self.grid_runner.set_visible(True)
             self.grid_prefix.set_visible(True)
             self.button_winetricks.set_visible(True)
@@ -10894,16 +11223,19 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
             self.popover_suggestion.popdown()
 
         self.entry_path.set_text(app)
+        if self.combobox_launcher.get_active_id() == "aurelia":
+            self._steamgriddb_steam_appid = app
         self.update_store_library(app)
         self.update_store_accounts(app)
 
         self.get_artwork()
 
-        shutil.copyfile(FAUGUS_PNG_RASTER, self.icon_temp)
+        steam_icon = get_steam_icon_path(app) if self.combobox_launcher.get_active_id() == "aurelia" else None
+        shutil.copyfile(steam_icon or FAUGUS_PNG_RASTER, self.icon_temp)
         self.refresh_icon_preview()
 
         installed = self.store_installed(app)
-        if installed and not self.steamgriddb_enabled:
+        if installed and installed.get("executable") and not self.steamgriddb_enabled:
             exe = os.path.join(installed.get("install_path", ""), installed.get("executable", ""))
             run_in_background(lambda: idle_add_while_open(self.closed_event, self.apply_shortcut_icon_status, self.extract_shortcut_icon(exe)))
 
@@ -10939,10 +11271,43 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
 
     def update_store_library(self, app, saved=""):
         installed = self.store_installed(app)
-        installed_dir = os.path.dirname(installed.get("install_path", "")) if installed else ""
+        installed_dir = installed.get("library") or os.path.dirname(installed.get("install_path", "")) if installed else ""
         store = STORES.get(self.combobox_launcher.get_active_id())
         default = ConfigManager().config.get(store["library_config"], "") if store else ""
+        if store and "libraries" in store:
+            libraries = self.store_libraries.get(self.combobox_launcher.get_active_id()) or []
+            default = installed_dir or saved or (default if default in libraries else "") or (libraries[0] if libraries else "")
+            self.entry_store_library.set_text(default)
+            self.combobox_store_library.set_active_id_silent(default)
+            self.combobox_store_library.set_sensitive(not installed)
+            return
         self.entry_store_library.set_text(expand_path(saved) or installed_dir or expand_path(default) or os.path.expanduser("~/Games"))
+
+    def load_store_libraries(self, store_id):
+        closed_event = self.closed_event
+
+        def worker():
+            libraries = STORES[store_id]["libraries"]()
+            idle_add_while_open(closed_event, self.set_store_libraries, store_id, libraries)
+
+        run_in_background(worker)
+
+    def set_store_libraries(self, store_id, libraries):
+        self.store_libraries[store_id] = libraries
+        if self.combobox_launcher.get_active_id() != store_id:
+            return False
+        saved = self.entry_store_library.get_text()
+        self.combobox_store_library.remove_all()
+        for library in libraries:
+            self.combobox_store_library.append(library, library)
+        if saved and saved not in libraries:
+            self.combobox_store_library.append(saved, saved)
+        self.update_store_library(self.store_app, saved)
+        return False
+
+    def on_combobox_store_library_changed(self, combobox):
+        if combobox.get_active_id():
+            self.entry_store_library.set_text(combobox.get_active_id())
 
     def on_button_store_library_clicked(self, widget):
         filechooser = new_file_chooser(
@@ -10966,7 +11331,6 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         self.combobox_launcher.append_header(_("Add a game"))
         self.combobox_launcher.append("windows", "Windows")
         self.combobox_launcher.append("linux", "Linux")
-        self.combobox_launcher.append("battlenet", _("Battle.net (Experimental)"))
         self.combobox_launcher.append("egs", "Epic Games")
         self.combobox_launcher.append("gog_games", "GOG")
         self.combobox_launcher.append("steam", "Steam")
@@ -10978,6 +11342,10 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         self.combobox_launcher.append("rockstar", "Rockstar Launcher")
         self.combobox_launcher.append("ubisoft", "Ubisoft Connect")
         self.combobox_launcher.append("wargaming", "Wargaming Game Center")
+        self.combobox_launcher.append_separator()
+        self.combobox_launcher.append_header(_("Experimental"))
+        self.combobox_launcher.append("battlenet", "Battle.net")
+        self.combobox_launcher.append("aurelia", "Steam")
 
     def populate_combobox_with_runtimes(self):
         self.combobox_runtime.append("umu-steamrt4", "SteamRT4 ({})".format(_("Default")), "SteamRT4")
@@ -11419,7 +11787,8 @@ def main():
     suppress_adwaita_theme_warning()
 
     for flag, dialog_class in (("--whats-new", WhatsNewDialog), ("--epic-login", EpicLoginDialog),
-                               ("--gog-login", GogLoginDialog), ("--bnet-login", BnetLoginDialog)):
+                               ("--gog-login", GogLoginDialog), ("--bnet-login", BnetLoginDialog),
+                               ("--steam-login", SteamLoginDialog)):
         if flag in sys.argv:
             sys.exit(run_dialog_process(dialog_class))
 
