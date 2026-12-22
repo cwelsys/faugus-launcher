@@ -31,7 +31,7 @@ from faugus.core import github_api_headers, update_games_json, version_key
 from faugus.main_screen_nav import adjust_widget_value, carousel_move_coalesced, focus_bottom_bar_by_column, focus_flowbox_child, focus_top_bar, navigate_focus
 from faugus.tray_only import spawn as tray_only_spawn
 
-VERSION = "2.6.6"
+VERSION = "2.7.0"
 
 GLib.set_prgname(APP_ID)
 
@@ -6704,6 +6704,12 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             self.show_store_login(game, with_logs, store_id)
             return
 
+        if IS_FLATPAK and store_id == "aurelia" and game.gameid not in self.running and not has_host_access():
+            show_message_dialog(_("Steam games can't run"),
+                                _("To run Steam games, Faugus needs access to the host system.") + "\n" + _("Run the command below in a terminal, then restart Faugus."),
+                                parent=self, commands=host_access_commands())
+            return
+
         self.play_launch_ghost(game.gameid, reverse=game.gameid in self.running)
 
         gameid = game.gameid
@@ -6764,6 +6770,11 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
     def stop_running_game(self, gameid):
         request_game_stop(gameid)
         kill_by_faugusid(gameid)
+        game = next((g for g in self.games if g.gameid == gameid), None)
+        if IS_FLATPAK and game and game.steam_app:
+            subprocess.Popen(["flatpak-spawn", "--host", f"--env=AURELIA_CONFIG_DIR={aurelia_config_dir()}",
+                              f"--env=AURELIA_DAEMON_SOCKET={os.environ['AURELIA_DAEMON_SOCKET']}", AURELIA, "stop", game.steam_app],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         session = self.play_sessions.get(gameid)
         if session:
