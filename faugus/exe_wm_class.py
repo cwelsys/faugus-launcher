@@ -25,8 +25,11 @@ def proton_names_windows_by_exe(runner):
     return version >= EXE_WM_CLASS_MIN_VERSIONS[match.group(1)]
 
 
-def launch_umu_game_id(gameid, runner):
-    return "umu-default" if proton_names_windows_by_exe(runner) else core.umu_game_id(gameid)
+def launch_umu_game_id(game, runner):
+    gameid = game.get("gameid", "")
+    if game.get("steam_app") or not proton_names_windows_by_exe(runner):
+        return core.umu_game_id(gameid)
+    return "umu-default"
 
 
 def launch_argument(launch_arguments, name):
@@ -41,7 +44,7 @@ def shortcut_wm_class(game):
     override = launch_argument(launch_arguments, "FAUGUS_WM_CLASS")
     if override:
         return override
-    if proton_names_windows_by_exe(core.resolve_game_runner(game.get("runner", ""))):
+    if not game.get("steam_app") and proton_names_windows_by_exe(core.resolve_game_runner(game.get("runner", ""))):
         umu_id = launch_argument(launch_arguments, "GAMEID") or "umu-default"
         app_id = umu_id[4:] if re.fullmatch(r"umu-\w+", umu_id) else "0"
         if app_id in ("default", "0"):

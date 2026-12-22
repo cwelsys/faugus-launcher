@@ -46,8 +46,9 @@ class ExeWmClassTests(unittest.TestCase):
     def test_launch_umu_game_id(self):
         self.make_proton("GE", "GE-Proton11-14")
         self.make_proton("Old", "GE-Proton11-12")
-        self.assertEqual(exe_wm_class.launch_umu_game_id("anything", "GE"), "umu-default")
-        self.assertEqual(exe_wm_class.launch_umu_game_id("anything", "Old"), core.umu_game_id("anything"))
+        self.assertEqual(exe_wm_class.launch_umu_game_id({"gameid": "anything"}, "GE"), "umu-default")
+        self.assertEqual(exe_wm_class.launch_umu_game_id({"gameid": "anything"}, "Old"), core.umu_game_id("anything"))
+        self.assertEqual(exe_wm_class.launch_umu_game_id({"gameid": "anything", "steam_app": "570"}, "GE"), core.umu_game_id("anything"))
 
     def wm(self, runner, path="/games/x/Game.exe", args="", gameid="g"):
         return exe_wm_class.shortcut_wm_class({"gameid": gameid, "runner": runner, "launch_arguments": args, "path": path})
@@ -71,6 +72,11 @@ class ExeWmClassTests(unittest.TestCase):
     def test_explicit_steam_id_kept(self):
         self.make_runners()
         self.assertEqual(self.wm("GE", args="GAMEID=umu-12345"), "steam_app_12345")
+
+    def test_steam_store_game_keeps_upstream_class(self):
+        self.make_runners()
+        game = {"gameid": "g", "runner": "GE", "launch_arguments": "", "path": "/games/x/Game.exe", "steam_app": "570"}
+        self.assertEqual(exe_wm_class.shortcut_wm_class(game), core.game_wm_class(game))
 
     def test_override(self):
         self.make_runners()
