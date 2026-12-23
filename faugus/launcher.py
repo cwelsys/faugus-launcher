@@ -6166,7 +6166,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
 
     def update_covers_margin(self):
         margin = max(50, 40 + math.ceil(self.cover_dimensions(self.cover_size)[1] * 0.025))
-        for widget, value in ((self.scroll_box, 0), (self.flowbox, margin)):
+        for widget, value in ((self.scroll_box, 10), (self.flowbox, margin - 10)):
             widget.set_margin_top(value)
             widget.set_margin_bottom(value)
             widget.set_margin_start(value)
@@ -6480,18 +6480,19 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         page_width = page.measure(Gtk.Orientation.HORIZONTAL, -1)[1]
         stack_width = self.page_stack_clip.measure(Gtk.Orientation.HORIZONTAL, -1)[1]
         backdrop_width = backdrop.measure(Gtk.Orientation.HORIZONTAL, -1)[1]
-        width = max(base_width, backdrop_width + page_width - stack_width)
+        width = backdrop_width + page_width - stack_width
         chrome_height = backdrop.measure(Gtk.Orientation.VERTICAL, backdrop_width)[1] - self.page_stack_clip.measure(Gtk.Orientation.VERTICAL, stack_width)[1]
         height = page.measure(Gtk.Orientation.VERTICAL, page_width)[1] + chrome_height
         titlebar = self.get_titlebar()
         if titlebar is not None and titlebar.get_visible():
-            height += titlebar.measure(Gtk.Orientation.VERTICAL, width)[1]
-        height = max(base_height, height)
+            height += titlebar.measure(Gtk.Orientation.VERTICAL, max(base_width, width))[1]
         monitor = self.get_display().get_monitor_at_surface(self.get_surface()) if self.get_surface() else None
         if monitor is not None:
             geometry = monitor.get_geometry()
             width = min(width, geometry.width)
             height = min(height, geometry.height)
+        width = max(base_width, width)
+        height = max(base_height, height)
         if (width, height) != getattr(self, "_fit_size", None):
             self._fit_size = (width, height)
             self.animate_window_size(width, height)
