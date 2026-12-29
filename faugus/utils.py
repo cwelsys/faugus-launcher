@@ -1776,6 +1776,20 @@ def create_mangohud_gamemode_checkboxes(obj):
     obj.checkbox_gamemode.set_tooltip_text(_("Tweaks your system to improve performance"))
 
 
+def create_store_checkboxes(obj):
+    obj.checkbox_dlcs = Gtk.CheckButton(label="DLCs")
+    obj.checkbox_dlcs.set_tooltip_text(_("Downloads the DLCs you own on Steam, GOG and Epic Games"))
+    obj.checkbox_cloud_saves = Gtk.CheckButton(label=_("Cloud Sync"))
+    obj.checkbox_cloud_saves.set_tooltip_text(_("Syncs the saves and playtime of Steam, GOG and Epic Games with the cloud"))
+    obj.checkbox_update_check = Gtk.CheckButton(label=_("Check for updates"))
+    obj.checkbox_update_check.set_tooltip_text(_("Checks for a new version of the game when the application starts and every hour"))
+    obj.checkbox_auto_update = Gtk.CheckButton(label=_("Auto-update"))
+    obj.checkbox_auto_update.set_tooltip_text(_("Automatically updates the game when a new version is found"))
+    obj.checkbox_update_check.bind_property("active", obj.checkbox_auto_update, "sensitive", GObject.BindingFlags.SYNC_CREATE)
+    obj.checkbox_update_launch = Gtk.CheckButton(label=_("Update on launch"))
+    obj.checkbox_update_launch.set_tooltip_text(_("Checks for and updates the game when launching it"))
+
+
 def choose_shortcut_icon(obj):
     filechooser = new_file_chooser(
         obj,
@@ -2560,23 +2574,23 @@ STORES = {
     "egs": {
         "field": "epic_app", "library_field": "epic_library", "library_config": "epic-library", "ensure": ensure_legendary,
         "account": read_epic_account, "library": read_epic_library, "logout": logout_epic_account,
-        "installed": epic_installed_game, "uninstall": uninstall_epic_app, "login": "--epic-login", "cloud": True,
+        "installed": epic_installed_game, "uninstall": uninstall_epic_app, "login": "--epic-login", "cloud": True, "dlcs": True,
     },
     "gog_games": {
         "field": "gog_app", "library_field": "gog_library", "library_config": "gog-library", "ensure": ensure_gogdl,
         "account": read_gog_account, "library": read_gog_library, "logout": logout_gog_account,
-        "installed": gog_installed_game, "uninstall": uninstall_gog_game, "login": "--gog-login", "cloud": True,
+        "installed": gog_installed_game, "uninstall": uninstall_gog_game, "login": "--gog-login", "cloud": True, "dlcs": True,
     },
     "battlenet": {
         "field": "bnet_app", "library_field": "bnet_library", "library_config": "bnet-library", "ensure": ensure_bnet,
         "account": read_bnet_account, "library": read_bnet_library, "logout": logout_bnet_account,
-        "installed": bnet_installed_game, "uninstall": uninstall_bnet_game, "login": "--bnet-login", "login_warning": True, "cloud": False,
+        "installed": bnet_installed_game, "uninstall": uninstall_bnet_game, "login": "--bnet-login", "login_warning": True, "cloud": False, "dlcs": False,
         "licenses": read_bnet_licenses, "license_field": "bnet_license",
     },
     "aurelia": {
         "field": "steam_app", "library_field": "steam_library", "library_config": "steam-library", "ensure": ensure_aurelia,
         "account": read_steam_account, "library": read_steam_library, "logout": logout_steam_account,
-        "installed": steam_installed_game, "uninstall": uninstall_steam_game, "login": "--steam-login", "cloud": True,
+        "installed": steam_installed_game, "uninstall": uninstall_steam_game, "login": "--steam-login", "cloud": True, "dlcs": True,
         "libraries": read_steam_libraries,
     },
 }
@@ -2614,7 +2628,8 @@ GAME_FIELDS = [
     "steam_user", "disable_umu", "runtime", "last_played", "discord_rpc",
     "epic_app", "epic_library", "gog_app", "gog_library", "bnet_app", "bnet_library", "bnet_license",
     "steam_app", "steam_library",
-    "wayland", "wow64", "optiscaler", "gpu", "cloud_saves",
+    "wayland", "wow64", "optiscaler", "gpu", "cloud_saves", "dlcs",
+    "update_check", "auto_update", "update_launch",
 ]
 
 
@@ -2632,6 +2647,10 @@ def game_to_save_dict(game):
             "wow64": True if game.wow64 else "",
             "optiscaler": True if game.optiscaler else "",
             "cloud_saves": True if game.cloud_saves else "",
+            "dlcs": True if game.dlcs else "",
+            "update_check": True if game.update_check else "",
+            "auto_update": True if game.auto_update else "",
+            "update_launch": True if game.update_launch else "",
             "addapp_enabled": "addapp_enabled" if game.addapp_enabled else "",
             "disable_umu": True if game.disable_umu else ""}
 
@@ -2639,7 +2658,8 @@ def game_to_save_dict(game):
 def prepare_game_kwargs(data):
     defaults = {f: "" for f in GAME_FIELDS}
     defaults.update({"playtime": 0, "hidden": False, "no_sleep": False,
-                     "category": False, "cloud_saves": True})
+                     "category": False, "cloud_saves": True, "dlcs": True,
+                     "update_check": True, "update_launch": True})
     return {f: data.get(f, defaults[f]) for f in GAME_FIELDS}
 
 
@@ -3228,19 +3248,20 @@ def get_effective_accent_rgb():
     return (30, 30, 34)
 
 
-def set_button_progress(button, fraction):
+def set_button_progress(button, fraction, main_control=False):
     provider = getattr(button, "progress_css_provider", None)
     if provider is None:
         provider = Gtk.CssProvider()
         button.progress_css_provider = provider
-        button.get_style_context().add_provider(provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        button.get_style_context().add_provider(
+            provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 2 if main_control else Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
     pct = max(0.0, min(1.0, fraction)) * 100
     r, g, b = get_effective_accent_rgb()
-    css = (
-        "button { background-image: linear-gradient(to right, "
-        f"rgba({r}, {g}, {b}, 0.5) {pct:.1f}%, transparent {pct:.1f}%); }}"
-    )
+    bar = f"linear-gradient(to right, rgba({r}, {g}, {b}, 0.5) {pct:.1f}%, transparent {pct:.1f}%)"
+    css = f"button {{ background-image: {bar}; }}"
+    if main_control:
+        css += f" button:hover {{ background-image: linear-gradient(alpha(currentColor, 0.07), alpha(currentColor, 0.07)), {bar}; }}"
     provider.load_from_string(css)
 
 

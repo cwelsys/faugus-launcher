@@ -261,6 +261,9 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         self.manual_backup = None
         self.manual_backup_progress = 0.0
         self.play_sessions = {}
+        self.game_updates = set()
+        self.updating = {}
+        self.cancelled_updates = set()
 
         if not os.path.exists(RUNNING_GAMES):
             save_json_file({}, RUNNING_GAMES)
@@ -438,6 +441,10 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         self.action_context_delete.connect("activate", self.on_context_menu_delete)
         self.add_action(self.action_context_delete)
 
+        self.action_context_update = Gio.SimpleAction.new("context-update", None)
+        self.action_context_update.connect("activate", self.on_context_menu_update)
+        self.add_action(self.action_context_update)
+
         self.action_context_repair = Gio.SimpleAction.new("context-repair", None)
         self.action_context_repair.connect("activate", self.on_context_menu_repair)
         self.add_action(self.action_context_repair)
@@ -574,18 +581,23 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         GLib.timeout_add(1000, self.check_running)
 
         if any((game.epic_app or game.gog_app or game.steam_app) and game.cloud_saves for game in self.games):
-            self.pull_store_playtime()
+            self.pull_store_playtime(self.check_game_updates)
+        else:
+            self.check_game_updates()
+        GLib.timeout_add_seconds(3600, self.recheck_game_updates)
 
-    def pull_store_playtime(self):
+    def pull_store_playtime(self, on_finished=None):
         if getattr(self, "_store_playtime_sync", None):
             return
         process = subprocess.Popen([sys.executable, "-m", "faugus.core"], env=subprocess_env(),
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self._store_playtime_sync = process
-        GLib.child_watch_add(GLib.PRIORITY_DEFAULT, process.pid, self.on_store_playtime_pulled)
+        GLib.child_watch_add(GLib.PRIORITY_DEFAULT, process.pid, self.on_store_playtime_pulled, on_finished)
 
-    def on_store_playtime_pulled(self, pid, status):
+    def on_store_playtime_pulled(self, pid, status, on_finished):
         self._store_playtime_sync = None
+        if on_finished:
+            on_finished()
         if os.waitstatus_to_exitcode(status) != 0:
             return
         self.reload_playtimes()
@@ -595,6 +607,188 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             self.flowbox.invalidate_sort()
         self.update_overview_panel()
         return False
+
+    def check_game_updates(self):
+        if getattr(self, "_checking_updates", False) or not any(
+                game.update_check and store_installed_game(game) for game in self.games):
+            return
+        self._checking_updates = True
+
+        def check():
+            result = subprocess.run([sys.executable, "-m", "faugus.core", "--game-updates"], env=subprocess_env(),
+                                    stdout=subprocess.PIPE, text=True)
+            try:
+                updates = json.loads(result.stdout)
+            except ValueError:
+                updates = {}
+            GLib.idle_add(self.on_game_updates_checked, updates)
+
+        run_in_background(check)
+
+    def recheck_game_updates(self):
+        if not self.running and not self.updating:
+            self.check_game_updates()
+        return True
+
+    def on_game_updates_checked(self, updates):
+        self._checking_updates = False
+        for gameid, available in updates.items():
+            if available:
+                self.game_updates.add(gameid)
+            elif gameid not in self.updating:
+                self.game_updates.discard(gameid)
+        self.start_auto_updates()
+        self.refresh_update_buttons()
+        return False
+
+    def start_auto_updates(self):
+        if self.running or self.edit_mode_visible():
+            return
+        for game in self.games:
+            if (game.auto_update and game.gameid not in self.updating and game.gameid not in self.cancelled_updates
+                    and self.game_update_available(game)):
+                self.queue_game_update(game.gameid)
+
+    def queue_game_update(self, gameid):
+        self.updating[gameid] = {"process": None, "status": _("In queue"), "detail": "", "fraction": None}
+        self.run_next_update()
+
+    def toggle_game_update(self, game):
+        if self.edit_mode_visible():
+            return
+        if game.gameid in self.updating:
+            self.cancel_game_update(game.gameid)
+            return
+        self.queue_game_update(game.gameid)
+        self.refresh_update_buttons(game.gameid)
+
+    def run_next_update(self):
+        gameid = next(iter(self.updating), None)
+        if gameid is None or self.updating[gameid]["process"]:
+            return
+        cmd, run_env = self.runner_command(gameid)
+        process = subprocess.Popen(cmd + ["--update"], env=run_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.updating[gameid].update(process=process, status=_("Updating"))
+
+        def read_output():
+            for line in process.stdout:
+                if line.startswith("UPDATE "):
+                    GLib.idle_add(self.on_game_update_progress, gameid, line[len("UPDATE "):].rstrip("\n"))
+                else:
+                    print(line, end="")
+            GLib.idle_add(self.on_game_update_finished, gameid, process.wait())
+
+        run_in_background(read_output)
+
+    def on_game_update_progress(self, gameid, command):
+        update = self.updating.get(gameid)
+        if update is None:
+            return False
+        name, _sep, value = command.partition(" ")
+        if name == "LABEL":
+            update["status"] = value.split("\\n")[0]
+        elif name == "DETAIL":
+            update["detail"] = value.replace("\\n", "\n")
+        elif name in ("FRACTION", "PULSE"):
+            update["fraction"] = float(value) if name == "FRACTION" else None
+            now = GLib.get_monotonic_time()
+            if now - update.get("refreshed", 0) >= 1_000_000:
+                update["refreshed"] = now
+                self.refresh_update_buttons(gameid)
+        return False
+
+    def on_game_update_finished(self, gameid, returncode):
+        self.updating.pop(gameid, None)
+        if returncode == 0:
+            self.game_updates.discard(gameid)
+        self.refresh_update_buttons(gameid)
+        self.run_next_update()
+        next_gameid = next(iter(self.updating), None)
+        if next_gameid:
+            self.refresh_update_buttons(next_gameid)
+        return False
+
+    def cancel_game_update(self, gameid):
+        self.cancelled_updates.add(gameid)
+        process = self.updating[gameid]["process"]
+        if process is None:
+            del self.updating[gameid]
+        else:
+            process.stdin.close()
+            self.updating[gameid]["stopping"] = True
+        self.refresh_update_buttons(gameid)
+
+    def new_update_button(self):
+        add_css_once("play_badge", "button.play-badge { padding: 0; }")
+        button = self.create_main_button("faugus-update-symbolic", lambda widget: self.toggle_game_update(widget.game))
+        button.add_css_class("play-badge")
+        button.remove_css_class("flash-btn")
+        button.set_focusable(False)
+        button.set_visible(False)
+        button.icon = button.get_child()
+        button.queue_icon = new_icon_image("faugus-queue-symbolic.svg")
+        button.label = Gtk.Label()
+        button.game = None
+        self.size_update_button(button)
+        return button
+
+    def size_update_button(self, button):
+        scale = self.cover_size / 100 if self.interface_mode in ("Covers", "Carousel") else 1
+        size = round(40 * scale)
+        margin = round(10 * scale)
+        button.icon.set_pixel_size(round(16 * scale))
+        button.queue_icon.set_pixel_size(round(16 * scale))
+        attributes = Pango.AttrList()
+        attributes.insert(Pango.attr_size_new_absolute(round(12 * scale * Pango.SCALE)))
+        button.label.set_attributes(attributes)
+        button.set_size_request(size, size)
+        button.set_margin_end(margin)
+        if self.interface_mode == "List":
+            button.set_valign(Gtk.Align.CENTER)
+            return
+        button.set_halign(Gtk.Align.END if self.interface_mode == "Grid" else Gtk.Align.START)
+        button.set_margin_start(margin)
+        if self.interface_mode == "Grid":
+            button.set_valign(Gtk.Align.START)
+            button.set_margin_top(60)
+            return
+        button.set_valign(Gtk.Align.END)
+        button.set_margin_bottom(margin)
+
+    def set_update_button_state(self, button, game):
+        button.game = game
+        update = self.updating.get(game.gameid) if game else None
+        visible = update is not None or self.game_update_available(game)
+        button.set_visible(visible)
+        if not visible:
+            return
+        active = update is not None and update["process"] is not None
+        self.size_update_button(button)
+        fraction = update["fraction"] if active else None
+        if fraction is not None:
+            child = button.label
+        else:
+            child = button.queue_icon if update and not active else button.icon
+        button.set_child(child)
+        button.set_sensitive(not (update and update.get("stopping")))
+        if not active:
+            clear_button_progress(button)
+            button.set_tooltip_text(update["status"] + "\n" + _("Click to cancel") if update else _("Update"))
+            return
+        set_button_progress(button, fraction or 0, main_control=True)
+        button.label.set_text(f"{fraction or 0:.0%}")
+        button.set_tooltip_text("\n".join(text for text in (update["status"], update["detail"], _("Click to cancel")) if text))
+
+    def game_update_available(self, game):
+        return (game is not None and game.update_check and game.gameid in self.game_updates and game.gameid not in self.running
+                and store_installed_game(game) is not None)
+
+    def refresh_update_buttons(self, gameid=None):
+        buttons = [(child.update_button, child.game) for child in self.flowbox]
+        buttons += [(slot["update_button"], getattr(slot["box"], "game", None)) for slot in getattr(self, "carousel_slots", [])]
+        for button, game in buttons:
+            if gameid is None or (game and game.gameid == gameid):
+                self.set_update_button_state(button, game)
 
     def update_icon(self, carousel_games=None):
         game = self.selected(carousel_games)
@@ -1438,6 +1632,9 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         if self.running or changed:
             self.update_icon()
 
+        if changed:
+            self.refresh_update_buttons()
+
         if (self.running or changed) and self.selected():
             self.update_overview_panel()
 
@@ -1522,7 +1719,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         config.save_config()
 
     def quit_needs_confirmation(self):
-        return self.launcher_install is not None or self.manual_backup_running()
+        return self.launcher_install is not None or self.manual_backup_running() or bool(self.updating)
 
     def manual_backup_running(self):
         return self.manual_backup is not None and not self.manual_backup.done()
@@ -1543,6 +1740,10 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             return True
         if self.manual_backup_running():
             self.confirm_quit(_("A backup is in progress."), self.on_quit_during_backup_confirmed)
+            return True
+
+        if self.updating:
+            self.confirm_quit(_("An update is in progress."), self.on_quit_during_update_confirmed)
             return True
 
         self.save_interface_settings()
@@ -1567,6 +1768,14 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             self.set_visible(False)
             self.manual_backup.add_done_callback(lambda _future: GLib.idle_add(self.close))
         elif confirmed:
+            self.close()
+
+    def on_quit_during_update_confirmed(self, confirmed):
+        if confirmed:
+            process = next((update["process"] for update in self.updating.values() if update["process"]), None)
+            self.updating.clear()
+            if process:
+                process.stdin.close()
             self.close()
 
     def cancel_launcher_install(self):
@@ -2180,8 +2389,10 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         label.set_vexpand(True)
 
         play_badge = self.new_play_badge()
+        update_button = self.new_update_button()
         picture_overlay = Gtk.Overlay(child=picture)
         picture_overlay.add_overlay(play_badge)
+        picture_overlay.add_overlay(update_button)
         hbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         hbox.append(picture_overlay)
         hbox.append(label)
@@ -2198,6 +2409,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         card.add_css_class("carousel-cover-box")
         make_descendants_untargetable(card)
         self.make_targetable_up_to(play_badge, card)
+        self.make_targetable_up_to(update_button, card)
 
         style_provider = Gtk.CssProvider()
         card.get_style_context().add_provider(style_provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
@@ -2211,6 +2423,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             "label": label,
             "platform_badge": platform_badge,
             "play_badge": play_badge,
+            "update_button": update_button,
             "card_overlay": card_overlay,
             "style_provider": style_provider,
             "shadow_provider": shadow_provider,
@@ -2412,6 +2625,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         slot["platform_badge"].set_from_icon_name(self.platform_icon_name(game))
         self.size_platform_badge(slot["platform_badge"])
         self.size_platform_badge(slot["play_badge"])
+        self.set_update_button_state(slot["update_button"], game)
         slot["platform_badge"].set_visible(self.platform_icons_enabled)
 
     def carousel_radius_for_count(self, n):
@@ -2646,6 +2860,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
                 slot["label"].set_text("")
                 slot["platform_badge"].set_visible(False)
                 slot["box"].game = None
+                slot["update_button"].set_visible(False)
                 self.place_carousel_slot_base(slot)
                 slot["box"].set_opacity(0.0)
                 slot["box"].set_can_target(False)
@@ -4037,10 +4252,26 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             prev.grab_focus()
 
     def on_shutdown(self, widget):
-        subprocess.run(["pkexec", "shutdown", "-h", "now"])
+        self.request_power_action("PowerOff")
 
     def on_reboot(self, widget):
-        subprocess.run(["pkexec", "reboot"])
+        self.request_power_action("Reboot")
+
+    def request_power_action(self, method):
+        def on_reply(bus, result):
+            try:
+                bus.call_finish(result)
+            except GLib.Error as e:
+                print(f"{method} failed: {e}")
+
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        except GLib.Error as e:
+            print(f"{method} failed: {e}")
+            return
+        bus.call("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+                 method, GLib.Variant("(b)", (True,)), None,
+                 Gio.DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION, GLib.MAXINT32, None, on_reply)
 
     def on_close_fullscreen(self, widget):
         if self.quit_needs_confirmation():
@@ -4186,7 +4417,12 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         actions_section.append(_("Edit"), "win.context-edit")
         actions_section.append(_("Delete"), "win.context-delete")
 
-        if store_install:
+        if game.gameid in self.updating:
+            actions_section.append(_("Cancel update"), "win.context-update")
+        elif self.game_update_available(game):
+            actions_section.append(_("Update"), "win.context-update")
+
+        if store_install and game.gameid not in self.updating:
             actions_section.append(_("Repair"), "win.context-repair")
             actions_section.append(_("Uninstall"), "win.context-uninstall")
 
@@ -5378,6 +5614,12 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         if game:
             self.on_button_delete_clicked(game)
 
+    def on_context_menu_update(self, action, param):
+        self.context_menu.popdown()
+        game = self.selected()
+        if game:
+            self.toggle_game_update(game)
+
     def on_context_menu_repair(self, action, param):
         self.context_menu.popdown()
         game = self.selected()
@@ -5921,6 +6163,14 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         schedule_malloc_trim()
         games_data = load_json_file(GAMES_JSON, [])
 
+        outdated = [data for data in games_data if "update_launch" not in data
+                    and any(data.get(store["field"]) for store in STORES.values())]
+        if outdated:
+            automatic_updates = ConfigManager().config.get('automatic-updates', 'True') == 'True'
+            for data in outdated:
+                data["update_launch"] = True if automatic_updates else ""
+            save_json_file(games_data, GAMES_JSON)
+
         self.games.clear()
         for game_data in games_data:
             game = Game(**prepare_game_kwargs(game_data))
@@ -5997,6 +6247,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         for child in self.flowbox:
             self.size_platform_badge(child.platform_badge)
             self.size_platform_badge(child.play_badge)
+            self.set_update_button_state(child.update_button, child.game)
             self.lazy_images.unload(child)
         self.lazy_images.schedule()
 
@@ -6026,6 +6277,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         child.label = game_label
         child.platform_badge = self.new_platform_badge()
         child.platform_badge.set_from_icon_name(self.platform_icon_name(game))
+        child.update_button = self.new_update_button()
         child.add_css_class("flowbox-entry")
         child.set_css_name("entry")
 
@@ -6054,6 +6306,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             hbox.append(game_label)
             child.platform_badge.set_valign(Gtk.Align.CENTER)
             child.platform_badge.set_margin_end(10)
+            hbox.append(child.update_button)
             hbox.append(child.platform_badge)
 
             child.set_size_request(300, -1)
@@ -6115,6 +6368,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             child.play_badge = self.new_play_badge()
             cover_overlay = Gtk.Overlay(child=image2)
             cover_overlay.add_overlay(child.play_badge)
+            cover_overlay.add_overlay(child.update_button)
             hbox.append(cover_overlay)
 
             game_label.set_visible(self.labels_enabled)
@@ -6142,11 +6396,14 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             child.play_badge = self.new_play_badge()
             child.play_badge.set_valign(Gtk.Align.START)
             overlay.add_overlay(child.play_badge)
+            overlay.add_overlay(child.update_button)
         child.set_child(overlay)
 
         make_descendants_untargetable(child)
         if hasattr(child, "play_badge"):
             self.make_targetable_up_to(child.play_badge, child)
+        self.make_targetable_up_to(child.update_button, child)
+        self.set_update_button_state(child.update_button, game)
         self.flowbox.append(child)
         self.setup_dnd_for_widget(child)
 
@@ -6158,6 +6415,7 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         self.size_platform_badge(flowbox_child.platform_badge)
         if hasattr(flowbox_child, "play_badge"):
             self.size_platform_badge(flowbox_child.play_badge)
+        self.set_update_button_state(flowbox_child.update_button, game)
 
         if hasattr(flowbox_child, "image"):
             size = 40 if self.interface_mode == "List" else 90
@@ -6715,6 +6973,10 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         if not game:
             return
 
+        if game.gameid in self.updating:
+            show_message_dialog(_("%s is updating") % game.title, parent=self)
+            return
+
         store_id = game_store(game)
         if store_id and game.gameid not in self.running and not STORES[store_id]["account"]():
             self.show_store_login(game, with_logs, store_id)
@@ -6761,10 +7023,11 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             self.save_running()
             self.update_overview_panel()
 
-        if self.auto_close_on_launch:
+        if self.auto_close_on_launch and not self.updating:
             sys.exit()
 
         self.update_icon()
+        self.refresh_update_buttons(gameid)
 
     def runner_command(self, gameid):
         if APPIMAGE_PATH:
@@ -6804,6 +7067,9 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         self.processes.pop(game, None)
         self.play_sessions.pop(game, None)
         self.save_running()
+
+        if game in self.game_updates:
+            self.check_game_updates()
 
         self.reload_playtimes()
         self.sync_last_played_order(game)
@@ -7016,6 +7282,10 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
         edit_game_dialog.checkbox_sdl.set_active(game.sdl_enabled == True)
         edit_game_dialog.checkbox_no_sleep.set_active(game.no_sleep == True)
         edit_game_dialog.checkbox_cloud_saves.set_active(bool(game.cloud_saves))
+        edit_game_dialog.checkbox_dlcs.set_active(bool(game.dlcs))
+        edit_game_dialog.checkbox_update_check.set_active(bool(game.update_check))
+        edit_game_dialog.checkbox_auto_update.set_active(bool(game.auto_update))
+        edit_game_dialog.checkbox_update_launch.set_active(bool(game.update_launch))
         edit_game_dialog.checkbox_discord_rpc.set_active(game.discord_rpc == True)
         edit_game_dialog.checkbox_wayland.set_active(game.wayland == True)
         edit_game_dialog.checkbox_wow64.set_active(game.wow64 == True)
@@ -7080,6 +7350,10 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             self.processes.pop(gameid, None)
             self.save_running()
             self.update_icon()
+
+        self.game_updates.discard(gameid)
+        if gameid in self.updating:
+            self.cancel_game_update(gameid)
 
         if uninstall:
             self.uninstall_store_game(game)
@@ -7317,6 +7591,10 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
                 optiscaler=optiscaler,
                 gpu=gpu,
                 cloud_saves=STORES.get(launcher_id, {}).get("cloud", False) and add_game_dialog.checkbox_cloud_saves.get_active(),
+                dlcs=STORES.get(launcher_id, {}).get("dlcs", False) and add_game_dialog.checkbox_dlcs.get_active(),
+                update_check=add_game_dialog.checkbox_update_check.get_active(),
+                auto_update=add_game_dialog.checkbox_auto_update.get_active(),
+                update_launch=add_game_dialog.checkbox_update_launch.get_active(),
             )
             if launcher_id in STORES:
                 setattr(game, STORES[launcher_id]["field"], add_game_dialog.store_app)
@@ -7620,6 +7898,14 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
             game.lossless_present = edit_game_dialog.lossless_present
             game.no_sleep = edit_game_dialog.checkbox_no_sleep.get_active()
             game.cloud_saves = edit_game_dialog.checkbox_cloud_saves.get_active()
+            game.dlcs = edit_game_dialog.checkbox_dlcs.get_active()
+            enable_auto_update = edit_game_dialog.checkbox_auto_update.get_active() and not game.auto_update
+            check_updates = edit_game_dialog.checkbox_update_check.get_active() and (enable_auto_update or not game.update_check)
+            if enable_auto_update:
+                self.cancelled_updates.discard(game.gameid)
+            game.update_check = edit_game_dialog.checkbox_update_check.get_active()
+            game.auto_update = edit_game_dialog.checkbox_auto_update.get_active()
+            game.update_launch = edit_game_dialog.checkbox_update_launch.get_active()
             game.discord_rpc = edit_game_dialog.checkbox_discord_rpc.get_active()
             game.steamgriddb_id = edit_game_dialog._steamgriddb_suggestion_id or ""
 
@@ -7670,6 +7956,9 @@ class Main(Gtk.ApplicationWindow, HiDpiMixin):
                 write_addapp_bat(game.addapp_bat, game.path, game.addapp, game.addapp_delay, game.addapp_first, game.game_arguments)
 
             self.save_games()
+            self.refresh_update_buttons(game.gameid)
+            if check_updates:
+                self.check_game_updates()
 
             edited_child = self.find_flowbox_child_for_game(game)
             if edited_child is not None:
@@ -7942,6 +8231,10 @@ class Settings(Gtk.Box):
         ("sdl-enabled", "checkbox_sdl", False),
         ("no-sleep-enabled", "checkbox_no_sleep", False),
         ("cloud-saves", "checkbox_cloud_saves", True),
+        ("dlcs", "checkbox_dlcs", True),
+        ("game-update-check", "checkbox_update_check", True),
+        ("game-auto-update", "checkbox_auto_update", False),
+        ("game-update-launch", "checkbox_update_launch", True),
         ("splash-window-enabled", "checkbox_splash_window", True),
         ("automatic-updates", "checkbox_automatic_updates", True),
         ("system-tray", "checkbox_system_tray", False),
@@ -8215,8 +8508,7 @@ class Settings(Gtk.Box):
         self.button_winecfg_default.connect("clicked", self.on_button_winecfg_default_clicked)
         self.button_winecfg_default.set_size_request(120, -1)
 
-        self.checkbox_cloud_saves = Gtk.CheckButton(label=_("Cloud Sync"))
-        self.checkbox_cloud_saves.set_tooltip_text(_("Syncs the saves and playtime of Steam, GOG and Epic Games with the cloud"))
+        create_store_checkboxes(self)
         create_mangohud_gamemode_checkboxes(self)
         self.checkbox_sdl = Gtk.CheckButton(label="SDL")
         self.checkbox_sdl.set_tooltip_text(_("May fix gamepad issues with some games"))
@@ -8314,8 +8606,15 @@ class Settings(Gtk.Box):
             section_column(
                 titled_section(self.label_gpu, (self.combobox_gpu,)),
                 titled_section(self.label_tools, (
-                    self.checkbox_mangohud, self.checkbox_gamemode, self.checkbox_discord_rpc, self.checkbox_no_sleep,
-                    self.checkbox_cloud_saves, self.checkbox_sdl, self.checkbox_optiscaler, self.checkbox_wayland, self.checkbox_wow64,
+                    section_row(self.checkbox_mangohud, self.checkbox_wayland),
+                    section_row(self.checkbox_gamemode, self.checkbox_wow64),
+                    section_row(self.checkbox_discord_rpc, self.checkbox_optiscaler),
+                    section_row(self.checkbox_no_sleep, self.checkbox_sdl),
+                ), spacing=4),
+                titled_section(_("Stores"), (
+                    section_row(self.checkbox_cloud_saves, self.checkbox_dlcs),
+                    section_row(self.checkbox_update_check, self.checkbox_auto_update),
+                    self.checkbox_update_launch,
                 ), spacing=4),
             ),
             section_column(
@@ -8896,6 +9195,10 @@ class Game:
         optiscaler="",
         gpu="",
         cloud_saves=True,
+        dlcs=True,
+        update_check=True,
+        auto_update=False,
+        update_launch=True,
     ):
         self.gameid = gameid
         self.title = title
@@ -8946,6 +9249,10 @@ class Game:
         self.optiscaler = optiscaler
         self.gpu = gpu
         self.cloud_saves = cloud_saves
+        self.dlcs = dlcs
+        self.update_check = update_check
+        self.auto_update = auto_update
+        self.update_launch = update_launch
 
 
 class DuplicateDialog(Gtk.Dialog):
@@ -9470,6 +9777,9 @@ class BnetLoginDialog(EpicLoginDialog):
         return (self.is_battle_net(url) or loopback) and "ST" in urllib.parse.parse_qs(url.query)
 
     def login(self, code):
+        if self.hidden:
+            print(code, flush=True)
+            return ""
         return login_bnet_account(code)
 
     def on_login_finished(self, error):
@@ -9848,6 +10158,7 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         self.grid_game_arguments = build_grid(margin_bottom=False)
 
         self.grid_tools = build_grid(column_homogeneous=True)
+        self.grid_store = build_grid()
 
         add_css_once("addgame_dialog", """
         .add-game-media-button {
@@ -10044,9 +10355,9 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         self.entry_game_arguments = Gtk.Entry()
         self.entry_game_arguments.set_tooltip_text("-d3d11 -fullscreen")
 
-        self.checkbox_cloud_saves = Gtk.CheckButton(label=_("Cloud Sync"))
-        self.checkbox_cloud_saves.set_tooltip_text(_("Syncs the saves and playtime of Steam, GOG and Epic Games with the cloud"))
+        create_store_checkboxes(self)
         self.checkbox_cloud_saves.set_visible(False)
+        self.checkbox_dlcs.set_visible(False)
         create_mangohud_gamemode_checkboxes(self)
         self.checkbox_sdl = Gtk.CheckButton(label="SDL")
         self.checkbox_sdl.set_tooltip_text(_("May fix gamepad issues with some games"))
@@ -10118,12 +10429,14 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         tab_buttons = [
             ("page1", _("General")),
             ("tools", _("Tools")),
+            ("store", _("Store")),
             ("launch_arguments", _("Launch Arguments")),
             ("addapp", _("Additional Application")),
             ("lossless", "Lossless Scaling"),
         ]
         self.tab_names = [name for name, _label in tab_buttons]
         sidebar, self.tab_button_widgets = build_sidebar(self.view_stack, tab_buttons, 160)
+        self.tab_button("store").set_visible(False)
         self.sidebar_clip = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.EXTERNAL, vscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_width=True, child=sidebar)
         tab_switcher_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         tab_switcher_box.append(self.sidebar_clip)
@@ -10362,13 +10675,17 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         self.checkbox_discord_rpc.set_hexpand(True)
         self.grid_tools.attach(self.checkbox_no_sleep, 0, 3, 1, 1)
         self.checkbox_no_sleep.set_hexpand(True)
-        self.grid_tools.attach(self.checkbox_cloud_saves, 1, 0, 1, 1)
-        self.grid_tools.attach(self.checkbox_sdl, 1, 0, 1, 1)
-        self.grid_tools.attach(self.checkbox_optiscaler, 1, 1, 1, 1)
-        self.grid_tools.attach(self.checkbox_wayland, 1, 2, 1, 1)
-        self.grid_tools.attach(self.checkbox_wow64, 1, 3, 1, 1)
-        self.grid_tools.attach(self.button_winetricks, 0, 5, 1, 1)
-        self.grid_tools.attach(self.button_winecfg, 1, 5, 1, 1)
+        self.grid_tools.attach(self.checkbox_wayland, 1, 0, 1, 1)
+        self.grid_tools.attach(self.checkbox_wow64, 1, 1, 1, 1)
+        self.grid_tools.attach(self.checkbox_optiscaler, 1, 2, 1, 1)
+        self.grid_tools.attach(self.checkbox_sdl, 1, 3, 1, 1)
+        self.grid_tools.attach(self.button_winetricks, 0, 4, 1, 1)
+        self.grid_tools.attach(self.button_winecfg, 1, 4, 1, 1)
+        self.grid_store.attach(self.checkbox_cloud_saves, 0, 0, 1, 1)
+        self.grid_store.attach(self.checkbox_dlcs, 0, 1, 1, 1)
+        self.grid_store.attach(self.checkbox_update_check, 0, 2, 1, 1)
+        self.grid_store.attach(self.checkbox_auto_update, 0, 3, 1, 1)
+        self.grid_store.attach(self.checkbox_update_launch, 0, 4, 1, 1)
 
         box_tools = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         box_tools.append(self.grid_gpu)
@@ -10377,6 +10694,7 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         box_tools.append(self.grid_post_launch)
         box_tools.append(self.grid_tools)
         self.view_stack.add_named(box_tools, "tools")
+        self.view_stack.add_named(self.grid_store, "store")
         self.view_stack.add_named(self.launch_arguments_editor.widget, "launch_arguments")
         self.view_stack.add_named(self.addapp_panel.widget, "addapp")
         self.view_stack.add_named(self.lossless_panel.widget, "lossless")
@@ -10384,6 +10702,7 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         for widget in () if interface_mode not in ("Covers", "Carousel") else (
             *widget_children(page1),
             self.grid_tools,
+            self.grid_store,
             self.addapp_panel.widget,
             self.lossless_panel.widget,
             self.launch_arguments_editor.widget,
@@ -10422,6 +10741,10 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         self.checkbox_gamemode.set_active(self.default_gamemode)
         self.checkbox_no_sleep.set_active(self.default_no_sleep)
         self.checkbox_cloud_saves.set_active(self.default_cloud_saves)
+        self.checkbox_dlcs.set_active(self.default_dlcs)
+        self.checkbox_update_check.set_active(self.default_update_check)
+        self.checkbox_auto_update.set_active(self.default_auto_update)
+        self.checkbox_update_launch.set_active(self.default_update_launch)
         self.checkbox_discord_rpc.set_active(self.default_discord_rpc)
         self.checkbox_sdl.set_active(self.default_sdl_enabled)
         self.checkbox_wayland.set_active(self.default_wayland)
@@ -10500,9 +10823,10 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
     def tab_button(self, name):
         return self.tab_button_widgets[self.tab_names.index(name)]
 
-    def set_settings_tabs(self, visible, show_addapp=True):
+    def set_settings_tabs(self, visible, show_addapp=True, show_store=False):
         for name in self.tab_names[1:]:
-            self.tab_button(name).set_visible(visible and (show_addapp or name != "addapp"))
+            self.tab_button(name).set_visible(
+                visible and (show_addapp or name != "addapp") and (show_store or name != "store"))
         if not self.tab_button(self.view_stack.get_visible_child_name()).get_visible():
             self.tab_button("page1").set_active(True)
 
@@ -10988,6 +11312,10 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         self.checkbox_sdl.set_active(self.default_sdl_enabled)
         self.checkbox_no_sleep.set_active(self.default_no_sleep)
         self.checkbox_cloud_saves.set_active(self.default_cloud_saves)
+        self.checkbox_dlcs.set_active(self.default_dlcs)
+        self.checkbox_update_check.set_active(self.default_update_check)
+        self.checkbox_auto_update.set_active(self.default_auto_update)
+        self.checkbox_update_launch.set_active(self.default_update_launch)
         self.checkbox_discord_rpc.set_active(self.default_discord_rpc)
         self.checkbox_wayland.set_active(self.default_wayland)
         self.checkbox_wow64.set_active(self.default_wow64)
@@ -11041,18 +11369,12 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         self.checkbox_wow64.set_visible(False)
         self.checkbox_optiscaler.set_visible(False)
         self.checkbox_sdl.set_visible(False)
-        cloud = STORES.get(active_id, {}).get("cloud", False)
-        self.checkbox_cloud_saves.set_visible(cloud)
-        right_column = [self.checkbox_sdl, self.checkbox_optiscaler, self.checkbox_wayland, self.checkbox_wow64]
-        if cloud:
-            right_column.insert(0, self.checkbox_cloud_saves)
-        for row, widget in enumerate(right_column):
-            self.grid_tools.remove(widget)
-            self.grid_tools.attach(widget, 1, row, 1, 1)
+        self.checkbox_cloud_saves.set_visible(STORES.get(active_id, {}).get("cloud", False))
+        self.checkbox_dlcs.set_visible(STORES.get(active_id, {}).get("dlcs", False))
         self.checkbox_no_sleep.set_visible(True)
         self.checkbox_shortcut_steam.set_visible(True)
         self.combobox_steam_shortcut_user.set_visible(True)
-        self.set_settings_tabs(True, show_addapp=active_id == "windows")
+        self.set_settings_tabs(True, show_addapp=active_id == "windows", show_store=active_id in STORES)
         self.tab_switcher.set_reveal_child(True)
         self.button_shortcut_icon.set_visible(True)
 
@@ -11431,6 +11753,10 @@ class AddGame(Gtk.Box, HiDpiMixin, HookEntriesMixin, LaunchArgumentsMixin, AddAp
         self.default_sdl_enabled = cfg.config.get('sdl-enabled') == 'True'
         self.default_no_sleep = cfg.config.get('no-sleep-enabled') == 'True'
         self.default_cloud_saves = cfg.config.get('cloud-saves', 'True') == 'True'
+        self.default_update_check = cfg.config.get('game-update-check', 'True') == 'True'
+        self.default_auto_update = cfg.config.get('game-auto-update', 'False') == 'True'
+        self.default_update_launch = cfg.config.get('game-update-launch', 'True') == 'True'
+        self.default_dlcs = cfg.config.get('dlcs', 'True') == 'True'
         self.default_discord_rpc = cfg.config.get('discord-rpc-enabled') == 'True'
         self.default_wayland = cfg.config.get('wayland') == 'True'
         self.default_wow64 = cfg.config.get('wow64') == 'True'
