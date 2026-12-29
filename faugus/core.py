@@ -1,3 +1,4 @@
+import fcntl
 import functools
 import json
 import os
@@ -12,7 +13,7 @@ import zlib
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 
-from faugus.path_manager import AURELIA, BNET_CONFIG, COMPATIBILITY_DIRS, LAZYPEON, COVERS_DIR, FAUGUS_LAUNCHER_STATE_DIR, GAMES_JSON, GOG_CONFIG, GOGDL, ICONS_DIR, LEGENDARY, LEGENDARY_CONFIG, PROTON_CACHYOS
+from faugus.path_manager import APPIMAGE_PATH, AURELIA, AVAILABLE_UPDATES, BNET_CONFIG, CANCELLED_UPDATES, COMPATIBILITY_DIRS, LAZYPEON, COVERS_DIR, FAUGUS_LAUNCHER_STATE_DIR, GAMES_JSON, GOG_CONFIG, GOGDL, ICONS_DIR, LEGENDARY, LEGENDARY_CONFIG, PROTON_CACHYOS, RUNNING_GAMES, UPDATES_DIR, subprocess_env
 
 
 def github_api_headers(url):
@@ -294,7 +295,7 @@ def sync_steam_playtime():
         return False
     try:
         result = subprocess.run([AURELIA, "--json", "list"], capture_output=True, text=True, timeout=120,
-                                stdin=subprocess.DEVNULL)
+                                stdin=subprocess.DEVNULL, env={**os.environ, "AURELIA_NO_DAEMON": "1"})
         totals = {str(item["app_id"]): int(item.get("playtime_forever_minutes") or 0) * 60
                   for item in json.loads(result.stdout) if isinstance(item, dict) and item.get("app_id")}
     except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError):
@@ -327,6 +328,82 @@ def game_wm_class(game):
 
 def stop_request_path(gameid):
     return os.path.join(FAUGUS_LAUNCHER_STATE_DIR, f"stop-{gameid}")
+
+
+def update_queue_busy():
+    try:
+        with open(os.path.join(UPDATES_DIR, ".queue")) as queue:
+            fcntl.flock(queue, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except FileNotFoundError:
+        pass
+    return False
+
+
+def read_game_update(gameid):
+    try:
+        with open(os.path.join(UPDATES_DIR, gameid)) as f:
+            state = json.load(f)
+    except FileNotFoundError:
+        return None
+    except ValueError:
+        state = {}
+    return state if not state.get("failed") and update_queue_busy() else None
+
+
+def running_game_updates():
+    try:
+        return [gameid for gameid in os.listdir(UPDATES_DIR) if not gameid.startswith(".") and read_game_update(gameid) is not None]
+    except FileNotFoundError:
+        return []
+
+
+def stop_game_update(gameid):
+    try:
+        os.remove(os.path.join(UPDATES_DIR, gameid))
+    except FileNotFoundError:
+        pass
+
+
+def runner_command(gameid):
+    if APPIMAGE_PATH:
+        return [APPIMAGE_PATH, "--game", gameid], {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    return [sys.executable, "-m", "faugus.runner", "--game", gameid], subprocess_env()
+
+
+def next_game_update():
+    queued = []
+    for entry in os.scandir(UPDATES_DIR):
+        if not entry.name.startswith(".") and load_json_file(entry.path, {}).get("active") is False:
+            queued.append((entry.stat().st_mtime_ns, entry.name))
+    return min(queued)[1] if queued else None
+
+
+def run_update_queue(queue=None, command=runner_command):
+    os.makedirs(UPDATES_DIR, exist_ok=True)
+    gameid = next_game_update()
+    if not gameid:
+        return None
+    if queue is None:
+        with open(os.path.join(UPDATES_DIR, ".queue"), "w") as queue:
+            try:
+                fcntl.flock(queue, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return None
+            return run_update_queue(queue, command)
+    cmd, env = command(gameid)
+    return subprocess.Popen(cmd + ["--update"], env=env, stdin=queue, start_new_session=True)
+
+
+def queue_game_update(gameid, quiet=False):
+    if read_game_update(gameid) is not None:
+        return
+    os.makedirs(UPDATES_DIR, exist_ok=True)
+    temp = os.path.join(UPDATES_DIR, f".{gameid}")
+    with open(temp, "w") as f:
+        json.dump({"active": False, "quiet": quiet}, f)
+    os.replace(temp, os.path.join(UPDATES_DIR, gameid))
 
 
 def kill_by_faugusid(gameid):
@@ -691,14 +768,21 @@ def bnet_updates(app_names):
 
 def steam_updates(app_names):
     result = subprocess.run([AURELIA, "--json", "update"], capture_output=True, text=True, timeout=120, check=True,
-                            stdin=subprocess.DEVNULL)
+                            stdin=subprocess.DEVNULL, env={**os.environ, "AURELIA_NO_DAEMON": "1"})
     return {str(game["app_id"]) for game in json.loads(result.stdout)["updates"]}.intersection(app_names)
 
 
-def check_game_updates():
+def save_available_updates(results):
+    available = set(load_json_file(AVAILABLE_UPDATES, []))
+    updated = {gameid for gameid in available if results.get(gameid, True)} | {gameid for gameid in results if results[gameid]}
+    if updated != available:
+        save_json_file(sorted(updated), AVAILABLE_UPDATES)
+
+
+def check_game_updates(gameids=None):
     from faugus.steam_setup import steam_installed_game
 
-    games = load_json_file(GAMES_JSON, [])
+    games = [game for game in load_json_file(GAMES_JSON, []) if gameids is None or game["gameid"] in gameids]
     checks = (
         ("epic_app", epic_installed_game, epic_updates),
         ("gog_app", gog_installed_game, gog_updates),
@@ -722,10 +806,28 @@ def check_game_updates():
     with ThreadPoolExecutor(max_workers=len(checks)) as pool:
         for result in pool.map(lambda args: check(*args), checks):
             results.update(result)
+    save_available_updates(results)
     return results
 
 
+def auto_update_games():
+    if any(os.path.exists(f"/proc/{pid}") for pid in load_json_file(RUNNING_GAMES, {}).values()):
+        return
+    cancelled = load_json_file(CANCELLED_UPDATES, [])
+    gameids = {game["gameid"] for game in load_json_file(GAMES_JSON, [])
+               if game.get("auto_update") and game.get("update_check", True) and game["gameid"] not in cancelled}
+    if not gameids:
+        return
+    for gameid, available in check_game_updates(gameids).items():
+        if available:
+            queue_game_update(gameid, quiet=True)
+    run_update_queue()
+
+
 if __name__ == "__main__":
+    if "--auto-update" in sys.argv:
+        auto_update_games()
+        raise SystemExit(0)
     if "--game-updates" in sys.argv:
         print(json.dumps(check_game_updates()))
         raise SystemExit(0)
